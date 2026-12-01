@@ -2391,6 +2391,15 @@ HRESULT WrappedID3D12Device::CreateSharedHandle(ID3D12DeviceChild *pObject,
   return m_pDevice->CreateSharedHandle(Unwrap(pObject), pAttributes, Access, Name, pHandle);
 }
 
+static void SkipCurrentChunkIfReading(ReadSerialiser &ser)
+{
+  ser.SkipCurrentChunk();
+}
+
+static void SkipCurrentChunkIfReading(WriteSerialiser &)
+{
+}
+
 template <typename SerialiserType>
 bool WrappedID3D12Device::Serialise_DynamicDescriptorCopies(
     SerialiserType &ser, const rdcarray<DynamicDescriptorCopy> &DescriptorCopies)
@@ -2414,7 +2423,7 @@ bool WrappedID3D12Device::Serialise_DynamicDescriptorCopies(
         m_ReplayDescriptorCopyCacheHits++;
         // The frame stream is immutable and this complete chunk contains only DescriptorCopies.
         // Execute every ordered copy against current live descriptor values, exactly as below.
-        ser.SkipCurrentChunk();
+        SkipCurrentChunkIfReading(ser);
         SERIALISE_CHECK_READ_ERRORS();
         return ApplyReplayDescriptorCopies(found->second);
       }

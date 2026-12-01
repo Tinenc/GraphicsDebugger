@@ -34,7 +34,7 @@
 
 #include <iostream>
 
-RDOC_CONFIG(bool, Debug_OpenConsole, true,
+RDOC_CONFIG(bool, Debug_OpenConsole, false,
             "Open a debug console window when injected into a target process. "
             "Disable this if the console interferes with the target application (e.g. SDK login windows).");
 
@@ -131,7 +131,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     BOOL ret = add_hooks();
     SetLastError(0);
 
-    if(!isReplayApp)
+    if(!isReplayApp && Debug_OpenConsole())
       std::cout << "RenderDoc AddHook " << (ret ? "true" : "false") << std::endl;
 
     return ret;

@@ -4,7 +4,7 @@
 
 ## DF / WeGame 启动工具
 
-运行 `launch_df_capture.bat`。它调用同目录的 `launch_df_capture.ps1` 和 `launch_df_ui.py`，打开本仓库 `x64/Development/qTinecmaTool.exe`，在 Launch 页面设置：
+运行 `launch_df_capture.bat`。它调用同目录的 `launch_df_capture.ps1` 和 `launch_df_ui.py`，优先打开本仓库 `x64/BreadDevelopment/qTinecmaTool.exe`（若未构建则回退到 `x64/Development/qTinecmaTool.exe`），在 Launch 页面设置：
 
 - Executable Path：`F:\WeGame\wegame.exe`
 - Working Directory：`F:\WeGame`
