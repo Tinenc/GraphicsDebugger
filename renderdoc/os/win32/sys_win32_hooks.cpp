@@ -333,6 +333,25 @@ private:
     return ret;
   }
 
+  static bool IsIgnoredChildProcess(const rdcstr &text, bool checkCmdFlags)
+  {
+    if(text.contains("tinecmatoolcmd.exe") || text.contains("qtinecmatool.exe") ||
+       text.contains("platformprocess.exe") || text.contains("qbblink") ||
+       text.contains("crashpad_handler") || text.contains("steamwebhelper.exe"))
+    {
+      return true;
+    }
+
+    if(checkCmdFlags &&
+       (text.contains("--type=renderer") || text.contains("--type=utility") ||
+        text.contains("--type=gpu-process") || text.contains("--type=crashpad-handler")))
+    {
+      return true;
+    }
+
+    return false;
+  }
+
   static bool ShouldInject(LPCWSTR lpApplicationName, LPCWSTR lpCommandLine)
   {
     if(!RenderDoc::Inst().GetCaptureOptions().hookIntoChildren)
@@ -341,15 +360,14 @@ private:
     bool inject = true;
 
     // sanity check to make sure we're not going to go into an infinity loop injecting into
-    // ourselves, and skip known-incompatible child processes (e.g. Qt WebEngine).
+    // ourselves, and skip known-incompatible child processes (e.g. Qt WebEngine / QBBlink / Crashpad).
     // steamwebhelper is Steam's Chromium host: injecting it stops the Steam UI from ever
-    // appearing, so it has to stay on this list even though we do want Steam's game children.
+    // appearing, so it has to stay on IsIgnoredChildProcess even though we want Steam's game children.
     if(lpApplicationName)
     {
       rdcstr app = strlower(StringFormat::Wide2UTF8(lpApplicationName));
 
-      if(app.contains("tinecmatoolcmd.exe") || app.contains("qtinecmatool.exe") ||
-         app.contains("platformprocess.exe") || app.contains("steamwebhelper.exe"))
+      if(IsIgnoredChildProcess(app, false))
       {
         inject = false;
       }
@@ -358,8 +376,7 @@ private:
     {
       rdcstr cmd = strlower(StringFormat::Wide2UTF8(lpCommandLine));
 
-      if(cmd.contains("tinecmatoolcmd.exe") || cmd.contains("qtinecmatool.exe") ||
-         cmd.contains("platformprocess.exe") || cmd.contains("steamwebhelper.exe"))
+      if(IsIgnoredChildProcess(cmd, true))
       {
         inject = false;
       }

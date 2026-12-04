@@ -1,6 +1,17 @@
 # TinecmaTool (Stealth RenderDoc v1.44)
 
-> 🎮 **面向 DirectX 12 商业游戏与《使命召唤》全系列的高可靠性图形调试与抓帧控制中心**
+> 🎮 **面向 DirectX 12 商业游戏与《使命召唤》全系列的高可靠性图形调试与抓帧控制中心（已合入 RenderDocBread 1.46.142 与 Win32 构建修复）**
+
+## Bread AI / RenderDocBread 集成说明（1.46.142）
+
+本分支同时集成了 RenderDocBread 的 Qt 编辑器增强、AI/MCP、Shader Workspace、CBuffer 编辑、帧流程及资源导出源码，并完整保留《使命召唤》双代理抓帧后端。支持通过 `build_windows.ps1` 构建标准 `x64/Development` 与 `Win32/Development`，或通过 `build_bread.ps1` / `run_bread.ps1` 构建并启动 `x64/BreadDevelopment/qTinecmaTool.exe`。
+
+- [工程架构](docs/Bread_DF_工程架构.md)
+- [工具使用说明书](docs/Bread_DF_工具使用说明书.md)
+- [圈选分析与网格查看器：使用与本次更新](docs/Bread_DF_圈选分析与网格查看器_2026-11-24.md)
+- [首次集成验证报告（2026-11-16）](docs/Bread_DF_验证报告_2026-11-16.md)
+- [固定上游提交与移植边界](integrations/renderdoc-bread/UPSTREAM.md)
+- [编译故障排除文档](docs/BUILD_TROUBLESHOOTING.md)
 
 TinecmaTool 是基于 RenderDoc v1.44 深度重构的隐匿性图形调试系统（Stealth Graphics Debugger）。针对现代商业大型 3D 游戏（如《使命召唤：现代战争 2019》战网版、《使命召唤 HQ》Steam 版等）严苛的反作弊监测与 D3D12/DXGI 设备拆分架构，彻底抛弃了易被拦截崩溃的全局钩子（Global Hook）与外部注入模式，构建了 **自研 DXGI + D3D12 双代理劫持层（Dual-Proxy）**、**PEB 模块链物理摘除**、**免杀安全门控** 以及 **一键式图形控制中心面板**。
 

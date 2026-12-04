@@ -1,6 +1,12 @@
 # TinecmaTool (Stealth RenderDoc) - 工具集与控制中心手册
 
-本目录 (`C:\Program Files\GraphicsDebugger-Steam-Cod\tools`) 包含 TinecmaTool 图形调试器的所有启动控制中心、双代理劫持层、诊断监测脚本以及反作弊免杀工具。
+本目录 (`C:\Program Files\GraphicsDebugger-Steam-Cod\tools`) 包含 TinecmaTool 图形调试器的所有启动控制中心、双代理劫持层、诊断监测脚本、DF/WeGame 辅助启动脚本以及反作弊免杀工具。
+
+### 构建多架构说明 (`x64` & `Win32`)
+
+1. 分别运行根目录 `.\build_windows.ps1 -Platform Win32` 和 `.\build_windows.ps1 -Platform x64`（`Win32` 自动映射到解决方案的 `x86` 平台）。`x64` 构建会在 `Win32/Development` 查找 32 位辅助程序（如 `TinecmaToolshim32.dll` / `TinecmaToolcmd.exe`）。
+2. 如需构建完整 BreadDevelopment 目录，可运行根目录 `.\build_bread.ps1`。
+3. DF / WeGame 启动辅助：同目录同时保留了 `launch_df_capture.bat` / `launch_df_capture.ps1` / `launch_df_ui.py`（优先使用 `x64/BreadDevelopment/qTinecmaTool.exe`，未构建时回退到 `x64/Development/qTinecmaTool.exe`）。
 
 ---
 
