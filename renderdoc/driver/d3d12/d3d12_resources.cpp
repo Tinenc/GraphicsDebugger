@@ -295,6 +295,7 @@ WrappedID3D12Resource::~WrappedID3D12Resource()
   }
 
   m_pDevice->GetResourceManager()->RemovePlacedResource(GetResourceID());
+  m_pDevice->UnregisterPlacedResource(GetResourceID());
 
   if(IsReplayMode(m_pDevice->GetState()))
     m_pDevice->RemoveReplayResource(GetResourceID());
@@ -2489,6 +2490,16 @@ UINT64 WrappedID3D12QueryHeap::GetResolveBufferSize() const
   return m_Valid.size() * GetResolveDataSize();
 }
 
+bool WrappedID3D12QueryHeap::HasValidQueriesToSave() const
+{
+  for(UINT i = 0; i < m_Valid.size(); i++)
+  {
+    if(m_Valid[i] != InvalidQueryType && CanCheckpointQuery(i, m_Valid[i]))
+      return true;
+  }
+  return false;
+}
+
 void WrappedID3D12QueryHeap::SaveValidQueries(ID3D12GraphicsCommandList *unwrappedList,
                                               ID3D12Resource *unwrappedDestBuf)
 {
@@ -2497,15 +2508,15 @@ void WrappedID3D12QueryHeap::SaveValidQueries(ID3D12GraphicsCommandList *unwrapp
   // find contiguous ranges, for sensible applications there should only be a few ranges rather than scattered queries.
   for(UINT i = 0; i < m_Valid.size();)
   {
-    // if we found a valid query, get the size of the range
-    if(m_Valid[i] != InvalidQueryType)
+    // Only resolve query types compatible with the internal DIRECT command list
+    if(m_Valid[i] != InvalidQueryType && CanCheckpointQuery(i, m_Valid[i]))
     {
       UINT start = i;
 
       // find the range of queries of the same type - even in an 'occlusion' query heap there could
       // be a mix of binary and non-binary occlusion
       for(; i < m_Valid.size(); i++)
-        if(m_Valid[i] != m_Valid[start])
+        if(m_Valid[i] != m_Valid[start] || !CanCheckpointQuery(i, m_Valid[i]))
           break;
 
       UINT num = i - start;

@@ -870,6 +870,8 @@ public:
   WrappedID3D12Heap(ResourceId id, ID3D12Heap *real, WrappedID3D12Device *device);
   virtual ~WrappedID3D12Heap()
   {
+    if(m_pDevice)
+      m_pDevice->UnregisterPlacedHeap(GetResourceID());
     SAFE_RELEASE(m_WholeMem);
     SAFE_RELEASE(m_Pageable);
     Shutdown();
@@ -1609,6 +1611,7 @@ public:
 
   UINT64 GetResolveDataSize() const;
   bool CanCheckpointQuery(UINT index, D3D12_QUERY_TYPE type) const;
+  bool HasValidQueriesToSave() const;
   UINT64 GetResolveBufferSize() const;
   void SaveValidQueries(ID3D12GraphicsCommandList *unwrappedList, ID3D12Resource *unwrappedDestBuf);
 

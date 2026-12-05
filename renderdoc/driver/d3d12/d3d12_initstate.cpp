@@ -84,6 +84,9 @@ void DoSerialise(SerialiserType &ser, ASBuildData::RTGeometryDesc &el)
 
 bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
 {
+  if(m_Device->HasFatalError())
+    return false;
+
   ResourceId id = GetResID(res);
   D3D12ResourceType type = IdentifyTypeByPtr(res);
 
@@ -108,6 +111,9 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
   {
     WrappedID3D12QueryHeap *heap = (WrappedID3D12QueryHeap *)res;
 
+    if(!heap->HasValidQueriesToSave())
+      return true;
+
     D3D12_RESOURCE_DESC desc;
 
     desc.Alignment = 0;
@@ -121,6 +127,9 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.SampleDesc.Quality = 0;
+
+    if(desc.Width == 0)
+      return true;
 
     HRESULT hr = S_OK;
 
@@ -137,6 +146,9 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
     }
 
     ID3D12GraphicsCommandList *list = Unwrap(m_Device->GetInitialStateList());
+    m_Device->RecordInitialStateDiag(
+        StringFormat::Fmt("QueryHeap %s size=%llu", ToStr(id).c_str(),
+                          (unsigned long long)desc.Width));
 
     heap->SaveValidQueries(list, copyDst);
 
@@ -162,8 +174,16 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
     bool nonresident = false;
     if(type == Resource_Heap)
     {
+      WrappedID3D12Heap *heap = (WrappedID3D12Heap *)res;
       wrappedResource = NULL;
-      unwrappedResource = ((WrappedID3D12Heap *)res)->GetUnwrappedWholeMemBuffer();
+      unwrappedResource = heap->GetUnwrappedWholeMemBuffer();
+      unwrappedPageable = heap->GetReal();
+
+      if(unwrappedResource == NULL)
+        return true;
+
+      if(!heap->IsResident())
+        nonresident = true;
     }
     else
     {
@@ -176,6 +196,14 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
 
     D3D12_RESOURCE_DESC desc = unwrappedResource->GetDesc();
 
+    // Skip inactive or uninitialized placed textures so we never transition or copy aliased heap
+    // memory whose compression metadata belongs to another overlapping resource or was never cleared.
+    if(type == Resource_Resource && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+       wrappedResource->GetHeap() != NULL && !m_Device->IsPlacedResourceActive(id))
+    {
+      return true;
+    }
+
     D3D12InitialContents initContents;
 
     Sparse::PageTable *sparseTable = NULL;
@@ -185,8 +213,16 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
 
     if(desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
-      if(type == Resource_Resource && wrappedResource->IsAccelerationStructureResource())
+      const SubresourceStateVector empty;
+      const SubresourceStateVector &states =
+          type == Resource_Heap ? empty : m_Device->GetSubresourceStates(GetResID(res));
+
+      if(type == Resource_Resource &&
+         (wrappedResource->IsAccelerationStructureResource() ||
+          (!states.empty() && states[0].IsStates() &&
+           states[0].ToStates() == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)))
       {
+        delete sparseTable;
         initContents = D3D12InitialContents(D3D12InitialContents::AccelerationStructure, NULL);
         SetInitialContents(GetResID(res), initContents);
         return true;
@@ -219,6 +255,9 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
       {
         // readback resources can't be copied by the GPU but are always immediately CPU readable, so
         // copy to a buffer now
+        if(nonresident && unwrappedPageable)
+          m_Device->GetReal()->MakeResident(1, &unwrappedPageable);
+
         size_t size = size_t(desc.Width);
         byte *buffer = AllocAlignedBuffer(RDCMAX(desc.Width, 64ULL));
 
@@ -234,6 +273,10 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
         }
         else
         {
+          FreeAlignedBuffer(buffer);
+          if(nonresident && unwrappedPageable)
+            m_Device->GetReal()->Evict(1, &unwrappedPageable);
+
           RDResult error;
           SET_ERROR_RESULT(error, ResultCode::OutOfMemory,
                            "Couldn't map directly readback buffer: HRESULT: %s", ToStr(hr).c_str());
@@ -241,11 +284,15 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
           return false;
         }
 
+        if(nonresident && unwrappedPageable)
+          m_Device->GetReal()->Evict(1, &unwrappedPageable);
+
         SetInitialContents(GetResID(res), D3D12InitialContents(buffer, size));
         return true;
       }
 
-      const bool isUploadHeap = (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD);
+      const bool isUploadHeap =
+          (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD || heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
 
       desc.Flags = D3D12_RESOURCE_FLAG_NONE;
       desc.Alignment = 0;
@@ -253,18 +300,15 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
       ID3D12Resource *copyDst = NULL;
       hr = m_Device->CreateInitialStateBuffer(desc, &copyDst);
 
-      if(nonresident)
+      if(nonresident && unwrappedPageable)
         m_Device->GetReal()->MakeResident(1, &unwrappedPageable);
 
-      const SubresourceStateVector empty;
-      const SubresourceStateVector &states =
-          type == Resource_Heap ? empty : m_Device->GetSubresourceStates(GetResID(res));
       RDCASSERT(type == Resource_Heap || states.size() == 1);
 
       D3D12_RESOURCE_BARRIER barrier;
       // upload heap resources can't be transitioned, and any resources in the new layouts don't
       // need to either since each submit does a big flush
-      const bool needsTransition = type == Resource_Resource && !isUploadHeap &&
+      const bool needsTransition = type == Resource_Resource && !isUploadHeap && !states.empty() &&
                                    states[0].IsStates() &&
                                    (states[0].ToStates() & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
 
@@ -279,6 +323,19 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
       }
 
       ID3D12GraphicsCommandList *list = Unwrap(m_Device->GetInitialStateList());
+      m_Device->RecordInitialStateDiag(StringFormat::Fmt(
+          "%s %s width=%llu heapType=%u nonresident=%u",
+          type == Resource_Heap ? "Heap" : "Buffer", ToStr(id).c_str(),
+          (unsigned long long)desc.Width, (uint32_t)heapProps.Type, nonresident ? 1U : 0U));
+
+      if(type == Resource_Heap)
+      {
+        D3D12_RESOURCE_BARRIER alias = {};
+        alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        alias.Aliasing.pResourceBefore = NULL;
+        alias.Aliasing.pResourceAfter = unwrappedResource;
+        list->ResourceBarrier(1, &alias);
+      }
 
       // transition to copy source
       if(needsTransition)
@@ -311,7 +368,8 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
         m_Device->ExecuteLists(NULL, true);
         m_Device->FlushLists();
 
-        m_Device->GetReal()->Evict(1, &unwrappedPageable);
+        if(unwrappedPageable)
+          m_Device->GetReal()->Evict(1, &unwrappedPageable);
       }
       else if(D3D12_Debug_SingleSubmitFlushing())
       {
@@ -324,8 +382,96 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
     }
     else
     {
-      if(nonresident)
+      const SubresourceStateVector &states =
+          m_Device->GetSubresourceStates(GetResID(wrappedResource));
+
+      const bool wantMSAAExpand =
+          (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count > 1);
+
+      UINT totalNativeSubresources = desc.MipLevels;
+      if(desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        totalNativeSubresources *= desc.DepthOrArraySize;
+      {
+        D3D12_FEATURE_DATA_FORMAT_INFO formatInfo = {};
+        formatInfo.Format = desc.Format;
+        m_Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &formatInfo, sizeof(formatInfo));
+        UINT planes = RDCMAX((UINT8)1, formatInfo.PlaneCount);
+        totalNativeSubresources *= planes;
+      }
+
+      rdcarray<ID3D12Pageable *> sparseNonResidentHeaps;
+      auto isSparseSubValid = [&](UINT sub) -> bool {
+        if(sparseTable == NULL || sub >= RDCMAX(1U, sparseTable->getNumSubresources()))
+          return sparseTable == NULL;
+
+        const Sparse::PageRangeMapping &mapping = sparseTable->getPageRangeMapping(sub);
+        if(!mapping.isMapped())
+          return false;
+
+        auto checkHeap = [&](ResourceId memId) -> bool {
+          if(memId == ResourceId())
+            return true;
+          if(!HasResource(memId))
+            return false;
+          WrappedID3D12Heap *h = GetResAs<WrappedID3D12Heap>(memId);
+          if(h == NULL)
+            return false;
+          if(!h->IsResident())
+          {
+            ID3D12Pageable *p = h->GetReal();
+            if(p && !sparseNonResidentHeaps.contains(p))
+              sparseNonResidentHeaps.push_back(p);
+          }
+          return true;
+        };
+
+        if(mapping.hasSingleMapping())
+          return checkHeap(mapping.singleMapping.memory);
+
+        bool anyMappedPage = false;
+        for(size_t p = 0; p < mapping.pages.size(); p++)
+        {
+          ResourceId memId = mapping.pages[p].memory;
+          if(memId != ResourceId())
+          {
+            if(!checkHeap(memId))
+              return false;
+            anyMappedPage = true;
+          }
+        }
+        return anyMappedPage;
+      };
+
+      rdcarray<bool> subEligible;
+      subEligible.resize(totalNativeSubresources);
+      bool anySubresourceEligible = false;
+      for(UINT i = 0; i < totalNativeSubresources; i++)
+      {
+        const bool isUndefinedLayout =
+            (i < states.size() && states[i].IsLayout() &&
+             states[i].ToLayout() == D3D12_BARRIER_LAYOUT_UNDEFINED);
+        const bool sparseOk = (sparseTable == NULL) ? true : isSparseSubValid(i);
+        subEligible[i] = !isUndefinedLayout && sparseOk;
+        if(subEligible[i])
+          anySubresourceEligible = true;
+      }
+
+      if(!anySubresourceEligible)
+      {
+        if(sparseTable)
+        {
+          initContents = D3D12InitialContents(D3D12InitialContents::SparseOnly, NULL);
+          initContents.sparseTable = sparseTable;
+          SetInitialContents(GetResID(res), initContents);
+        }
+        return true;
+      }
+
+      if(nonresident && unwrappedPageable)
         m_Device->GetReal()->MakeResident(1, &unwrappedPageable);
+      if(!sparseNonResidentHeaps.empty())
+        m_Device->GetReal()->MakeResident((UINT)sparseNonResidentHeaps.size(),
+                                          sparseNonResidentHeaps.data());
 
       ID3D12Resource *arrayTexture = NULL;
       BarrierSet::AccessType accessType = BarrierSet::CopySourceAccess;
@@ -334,9 +480,12 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
       bool isDepth =
           IsDepthFormat(desc.Format) || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
 
+      const UINT origSampleCount = desc.SampleDesc.Count;
+      const D3D12_RESOURCE_FLAGS origFlags = desc.Flags;
+
       bool isMSAA = false;
 
-      if(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count > 1)
+      if(wantMSAAExpand)
       {
         desc.Alignment = 0;
         desc.DepthOrArraySize *= (UINT16)desc.SampleDesc.Count;
@@ -366,12 +515,44 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
         isMSAA = true;
       }
 
+      SubresourceStateVector effectiveStates = states;
+      if(!isMSAA)
+      {
+        for(size_t i = 0; i < effectiveStates.size() && i < subEligible.size(); i++)
+        {
+          if(!subEligible[i])
+          {
+            effectiveStates[i] = effectiveStates[i].IsStates()
+                                     ? D3D12ResourceLayout::FromStates(D3D12_RESOURCE_STATE_COPY_SOURCE)
+                                     : D3D12ResourceLayout::FromLayout(D3D12_BARRIER_LAYOUT_COPY_SOURCE);
+          }
+        }
+      }
+
       ID3D12GraphicsCommandListX *list = m_Device->GetInitialStateList();
+      m_Device->RecordInitialStateDiag(StringFormat::Fmt(
+          "Tex %s dim=%u fmt=%s %llux%ux%u mips=%u samples=%u flags=0x%x placed=%u sparse=%u "
+          "state0=%s",
+          ToStr(id).c_str(), (uint32_t)desc.Dimension, ToStr(desc.Format).c_str(),
+          (unsigned long long)desc.Width, (uint32_t)desc.Height, (uint32_t)desc.DepthOrArraySize,
+          (uint32_t)desc.MipLevels, (uint32_t)origSampleCount,
+          (uint32_t)origFlags, wrappedResource->GetHeap() ? 1U : 0U, sparseTable ? 1U : 0U,
+          states.empty() ? "empty"
+                         : (states[0].IsStates() ? ToStr(states[0].ToStates()).c_str()
+                                                 : ToStr(states[0].ToLayout()).c_str())));
+
+      if(wrappedResource->GetHeap() != NULL)
+      {
+        D3D12_RESOURCE_BARRIER alias = {};
+        alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        alias.Aliasing.pResourceBefore = NULL;
+        alias.Aliasing.pResourceAfter = unwrappedResource;
+        Unwrap(list)->ResourceBarrier(1, &alias);
+      }
 
       BarrierSet barriers;
 
-      barriers.Configure(wrappedResource, m_Device->GetSubresourceStates(GetResID(wrappedResource)),
-                         accessType);
+      barriers.Configure(wrappedResource, effectiveStates, accessType);
       barriers.Apply(list);
 
       if(arrayTexture)
@@ -380,13 +561,37 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
         m_Device->CloseInitialStateList();
 
         m_Device->ExecuteLists(NULL, true);
-        m_Device->FlushLists();
+        if(!m_Device->FlushLists() || m_Device->HasFatalError())
+        {
+          SAFE_RELEASE(arrayTexture);
+          if(!sparseNonResidentHeaps.empty())
+            m_Device->GetReal()->Evict((UINT)sparseNonResidentHeaps.size(),
+                                       sparseNonResidentHeaps.data());
+          if(nonresident && unwrappedPageable)
+            m_Device->GetReal()->Evict(1, &unwrappedPageable);
+          delete sparseTable;
+          return false;
+        }
 
         // expand multisamples out to array
         m_Device->GetDebugManager()->CopyTex2DMSToArray(NULL, arrayTexture, unwrappedResource);
+        if(m_Device->HasFatalError())
+        {
+          SAFE_RELEASE(arrayTexture);
+          if(!sparseNonResidentHeaps.empty())
+            m_Device->GetReal()->Evict((UINT)sparseNonResidentHeaps.size(),
+                                       sparseNonResidentHeaps.data());
+          if(nonresident && unwrappedPageable)
+            m_Device->GetReal()->Evict(1, &unwrappedPageable);
+          delete sparseTable;
+          return false;
+        }
 
         // open the initial state list again for the remainder of the work
         list = m_Device->GetInitialStateList();
+        m_Device->RecordInitialStateDiag(
+            StringFormat::Fmt("TexMSAA_PostExpand %s fmt=%s", ToStr(id).c_str(),
+                              ToStr(desc.Format).c_str()));
 
         D3D12_RESOURCE_BARRIER b = {};
         b.Transition.pResource = arrayTexture;
@@ -446,8 +651,7 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
 
       for(UINT i = 0; i < numSubresources; i++)
       {
-        // skip non-MSAA sparse subresources that are not mapped at all
-        if(!isMSAA && sparseTable && !sparseTable->getPageRangeMapping(i).isMapped())
+        if(!isMSAA && i < subEligible.size() && !subEligible[i])
           continue;
 
         UINT64 subSize = 0;
@@ -490,6 +694,14 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
       }
       else
       {
+        SAFE_RELEASE(arrayTexture);
+        if(!sparseNonResidentHeaps.empty())
+          m_Device->GetReal()->Evict((UINT)sparseNonResidentHeaps.size(),
+                                     sparseNonResidentHeaps.data());
+        if(nonresident && unwrappedPageable)
+          m_Device->GetReal()->Evict(1, &unwrappedPageable);
+        delete sparseTable;
+
         RDResult error;
         SET_ERROR_RESULT(error, ResultCode::OutOfMemory,
                          "Couldn't create readback buffer: HRESULT: %s", ToStr(hr).c_str());
@@ -497,23 +709,24 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
         return false;
       }
 
-      // If we're not a sparse single-sampled texture, we copy the whole resource with all
-      // subresources. (In the loop above the continue will never be hit, so we can indicate quickly
-      // here that all subresources are present without needing to have {0...n}
-      if(isMSAA || sparseTable == NULL)
+      // Collapse to {~0U} only when all subresources were actually copied.
+      if(isMSAA || (sparseTable == NULL && subresources.size() == numSubresources))
         subresources = {~0U};
 
       // transition back
       barriers.Unapply(list);
 
-      if(nonresident || arrayTexture)
+      if(nonresident || !sparseNonResidentHeaps.empty() || arrayTexture)
       {
         m_Device->CloseInitialStateList();
 
         m_Device->ExecuteLists(NULL, true);
         m_Device->FlushLists();
 
-        if(nonresident)
+        if(!sparseNonResidentHeaps.empty())
+          m_Device->GetReal()->Evict((UINT)sparseNonResidentHeaps.size(),
+                                     sparseNonResidentHeaps.data());
+        if(nonresident && unwrappedPageable)
           m_Device->GetReal()->Evict(1, &unwrappedPageable);
       }
       else if(D3D12_Debug_SingleSubmitFlushing())

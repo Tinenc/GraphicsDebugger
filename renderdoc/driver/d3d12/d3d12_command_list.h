@@ -253,6 +253,18 @@ public:
 
   bool ValidateRootGPUVA(D3D12_GPU_VIRTUAL_ADDRESS buffer);
 
+  void RecordPlacedResourceOp(ID3D12Resource *res, bool activate = true)
+  {
+    if(res && ((WrappedID3D12Resource *)res)->GetHeap())
+      m_ListRecord->cmdInfo->placedOps.push_back(make_rdcpair(GetResID(res), activate));
+  }
+
+  void RecordPlacedResourceOpById(ResourceId id, bool activate = true)
+  {
+    if(m_pDevice->HasPlacedResources() && id != ResourceId())
+      m_ListRecord->cmdInfo->placedOps.push_back(make_rdcpair(id, activate));
+  }
+
   void AddSubmissionASBuildCallback(bool waitForSubmission, const std::function<bool()> &callback,
                                     const std::function<void()> &cleanupCallback)
   {

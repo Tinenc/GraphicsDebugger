@@ -256,9 +256,20 @@ void WrappedID3D12GraphicsCommandList::Barrier(UINT32 NumBarrierGroups,
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
 
     for(UINT i = 0; i < NumBarrierGroups; i++)
+    {
       if(pBarrierGroups[i].Type == D3D12_BARRIER_TYPE_TEXTURE)
+      {
         m_ListRecord->cmdInfo->barriers.newBarriers.append(pBarrierGroups[i].pTextureBarriers,
                                                            pBarrierGroups[i].NumBarriers);
+        for(UINT b = 0; b < pBarrierGroups[i].NumBarriers; b++)
+          RecordPlacedResourceOp(pBarrierGroups[i].pTextureBarriers[b].pResource);
+      }
+      else if(pBarrierGroups[i].Type == D3D12_BARRIER_TYPE_BUFFER)
+      {
+        for(UINT b = 0; b < pBarrierGroups[i].NumBarriers; b++)
+          RecordPlacedResourceOp(pBarrierGroups[i].pBufferBarriers[b].pResource);
+      }
+    }
   }
 }
 

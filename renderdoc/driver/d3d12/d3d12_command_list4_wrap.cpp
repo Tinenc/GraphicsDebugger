@@ -516,6 +516,7 @@ void WrappedID3D12GraphicsCommandList::BeginRenderPass(
       D3D12Descriptor *desc = GetWrapped(pRenderTargets[i].cpuDescriptor);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
 
       if(pRenderTargets[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
       {
@@ -523,6 +524,7 @@ void WrappedID3D12GraphicsCommandList::BeginRenderPass(
             GetResID(pRenderTargets[i].EndingAccess.Resolve.pSrcResource), eFrameRef_PartialWrite);
         m_ListRecord->MarkResourceFrameReferenced(
             GetResID(pRenderTargets[i].EndingAccess.Resolve.pDstResource), eFrameRef_PartialWrite);
+        RecordPlacedResourceOp(pRenderTargets[i].EndingAccess.Resolve.pDstResource);
       }
     }
 
@@ -531,6 +533,7 @@ void WrappedID3D12GraphicsCommandList::BeginRenderPass(
       D3D12Descriptor *desc = GetWrapped(pDepthStencil->cpuDescriptor);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
 
       if(pDepthStencil->DepthEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
       {
@@ -538,6 +541,7 @@ void WrappedID3D12GraphicsCommandList::BeginRenderPass(
             GetResID(pDepthStencil->DepthEndingAccess.Resolve.pSrcResource), eFrameRef_PartialWrite);
         m_ListRecord->MarkResourceFrameReferenced(
             GetResID(pDepthStencil->DepthEndingAccess.Resolve.pDstResource), eFrameRef_PartialWrite);
+        RecordPlacedResourceOp(pDepthStencil->DepthEndingAccess.Resolve.pDstResource);
       }
 
       if(pDepthStencil->StencilEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
@@ -548,6 +552,7 @@ void WrappedID3D12GraphicsCommandList::BeginRenderPass(
         m_ListRecord->MarkResourceFrameReferenced(
             GetResID(pDepthStencil->StencilEndingAccess.Resolve.pDstResource),
             eFrameRef_PartialWrite);
+        RecordPlacedResourceOp(pDepthStencil->StencilEndingAccess.Resolve.pDstResource);
       }
     }
   }

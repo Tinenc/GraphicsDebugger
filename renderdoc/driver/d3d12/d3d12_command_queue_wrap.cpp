@@ -136,7 +136,7 @@ void STDMETHODCALLTYPE WrappedID3D12CommandQueue::UpdateTileMappings(
 #define RANGE_OFFSET(i) (pHeapRangeStartOffsets ? pHeapRangeStartOffsets[i] : 0)
 #define RANGE_SIZE(i) (pRangeTileCounts ? pRangeTileCounts[i] : ~0U)
 
-    const UINT pageSize = 64 * 1024;
+    const UINT64 pageSize = 64 * 1024;
     const Sparse::Coord32 texelShape = pageTable.getPageTexelSize();
 
     // this persists from loop to loop. The effective offset is rangeBaseOffset +
@@ -959,6 +959,7 @@ void WrappedID3D12CommandQueue::ExecuteCommandListsInternal(UINT NumCommandLists
         m_QueueRecord->ContainsExecuteIndirect = true;
 
       m_pDevice->ApplyBarriers(record->bakedCommands->cmdInfo->barriers);
+      m_pDevice->ApplyPlacedResourceOps(record->bakedCommands->cmdInfo->placedOps);
 
       forceMapsListEvent |= record->bakedCommands->cmdInfo->forceMapsListEvent;
 

@@ -291,24 +291,35 @@ void BarrierSet::Apply(ID3D12GraphicsCommandListX *list)
 
 void BarrierSet::Unapply(ID3D12GraphicsCommandListX *list)
 {
-  D3D12_BARRIER_GROUP group;
-  group.NumBarriers = (UINT)newBarriers.size();
-  group.Type = D3D12_BARRIER_TYPE_TEXTURE;
-  group.pTextureBarriers = newBarriers.data();
-
   // real resource back to itself
   for(size_t i = 0; i < barriers.size(); i++)
     std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+
+  rdcarray<D3D12_TEXTURE_BARRIER> validNewBarriers;
+  validNewBarriers.reserve(newBarriers.size());
   for(size_t i = 0; i < newBarriers.size(); i++)
   {
     std::swap(newBarriers[i].AccessBefore, newBarriers[i].AccessAfter);
     std::swap(newBarriers[i].SyncBefore, newBarriers[i].SyncAfter);
     std::swap(newBarriers[i].LayoutBefore, newBarriers[i].LayoutAfter);
+
+    // D3D12 Enhanced Barriers forbid D3D12_BARRIER_LAYOUT_UNDEFINED as LayoutAfter.
+    // Any subsequent legal application barrier on a subresource whose tracked layout is
+    // UNDEFINED must specify LayoutBefore = UNDEFINED, which is valid from any physical layout.
+    if(newBarriers[i].LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
+      continue;
+
+    validNewBarriers.push_back(newBarriers[i]);
   }
+
+  D3D12_BARRIER_GROUP group;
+  group.NumBarriers = (UINT)validNewBarriers.size();
+  group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+  group.pTextureBarriers = validNewBarriers.data();
 
   if(!barriers.empty())
     list->ResourceBarrier((UINT)barriers.size(), &barriers[0]);
-  if(!newBarriers.empty())
+  if(!validNewBarriers.empty())
     list->Barrier(1, &group);
   // if we had new-to-old barriers we should not ever be unapplying that barrier set as it's
   // one-way.

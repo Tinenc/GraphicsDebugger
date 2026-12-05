@@ -526,6 +526,7 @@ void WrappedID3D12GraphicsCommandList::ResolveSubresourceRegion(
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstResource);
   }
 }
 

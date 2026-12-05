@@ -3746,7 +3746,7 @@ void D3D12ResourceManager::ApplyBarriers(BarrierSet &barriers,
 
     if(trans.Subresources.NumMipLevels == 0)
     {
-      size_t first = 0;
+      size_t first = trans.Subresources.IndexOrFirstMipLevel;
       if(trans.Subresources.IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
         first = 0;
 
@@ -3764,30 +3764,38 @@ void D3D12ResourceManager::ApplyBarriers(BarrierSet &barriers,
           break;
       }
     }
-
-    D3D12_RESOURCE_DESC desc = trans.pResource->GetDesc();
-
-    UINT arrays = RDCMAX((UINT16)1, desc.DepthOrArraySize);
-    if(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-      arrays = 1;
-    UINT mips = RDCMAX((UINT16)1, desc.MipLevels);
-
-    for(UINT p = trans.Subresources.FirstPlane; p < trans.Subresources.NumPlanes; p++)
+    else
     {
-      for(UINT a = trans.Subresources.FirstArraySlice; a < trans.Subresources.NumArraySlices; a++)
-      {
-        for(UINT m = trans.Subresources.IndexOrFirstMipLevel; m < trans.Subresources.NumMipLevels; m++)
-        {
-          UINT sub = ((p * arrays) + a) * mips + m;
+      D3D12_RESOURCE_DESC desc = trans.pResource->GetDesc();
 
-          // layout must either match StateBefore, be undefined, or else be in the common state
-          BARRIER_ASSERT(
-              "Mismatching before state",
-              (st[sub].IsLayout() && st[sub].ToLayout() == trans.LayoutBefore) ||
-                  trans.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
-                  (st[sub].IsStates() && st[sub].ToStates() == D3D12_RESOURCE_STATE_COMMON),
-              st[sub], trans.LayoutBefore, sub);
-          st[sub] = D3D12ResourceLayout::FromLayout(trans.LayoutAfter);
+      UINT arrays = RDCMAX((UINT16)1, desc.DepthOrArraySize);
+      if(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        arrays = 1;
+      UINT mips = RDCMAX((UINT16)1, desc.MipLevels);
+
+      UINT endPlane = trans.Subresources.FirstPlane + trans.Subresources.NumPlanes;
+      UINT endArray = trans.Subresources.FirstArraySlice + trans.Subresources.NumArraySlices;
+      UINT endMip = trans.Subresources.IndexOrFirstMipLevel + trans.Subresources.NumMipLevels;
+
+      for(UINT p = trans.Subresources.FirstPlane; p < endPlane; p++)
+      {
+        for(UINT a = trans.Subresources.FirstArraySlice; a < endArray; a++)
+        {
+          for(UINT m = trans.Subresources.IndexOrFirstMipLevel; m < endMip; m++)
+          {
+            UINT sub = ((p * arrays) + a) * mips + m;
+            if(sub >= st.size())
+              continue;
+
+            // layout must either match StateBefore, be undefined, or else be in the common state
+            BARRIER_ASSERT(
+                "Mismatching before state",
+                (st[sub].IsLayout() && st[sub].ToLayout() == trans.LayoutBefore) ||
+                    trans.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+                    (st[sub].IsStates() && st[sub].ToStates() == D3D12_RESOURCE_STATE_COMMON),
+                st[sub], trans.LayoutBefore, sub);
+            st[sub] = D3D12ResourceLayout::FromLayout(trans.LayoutAfter);
+          }
         }
       }
     }
@@ -3820,6 +3828,10 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
   }
   else if(srcState.IsLayout() && dstState.IsLayout())
   {
+    if(dstState.ToLayout() == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+       srcState.ToLayout() == dstState.ToLayout())
+      return;
+
     D3D12_TEXTURE_BARRIER b = {};
 
     b.LayoutBefore = srcState.ToLayout();
@@ -3830,8 +3842,6 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
     b.LayoutAfter = dstState.ToLayout();
     if(b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED)
       b.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
-    if(b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
-      b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
     b.Subresources.IndexOrFirstMipLevel = (UINT)subresource;
     b.pResource = res;
 
@@ -3856,6 +3866,8 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
         barriers.barriers.push_back(b);
       }
 
+      if(dstState.ToLayout() != D3D12_BARRIER_LAYOUT_UNDEFINED &&
+         dstState.ToLayout() != D3D12_BARRIER_LAYOUT_COMMON)
       {
         D3D12_TEXTURE_BARRIER b = {};
 
@@ -3865,10 +3877,6 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
         b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
         b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
         b.LayoutAfter = dstState.ToLayout();
-        if(b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED)
-          b.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
-        if(b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
-          b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
         b.Subresources.IndexOrFirstMipLevel = (UINT)subresource;
         b.pResource = res;
 

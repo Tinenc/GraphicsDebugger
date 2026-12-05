@@ -762,6 +762,7 @@ private:
   // list of all queues being captured
   rdcarray<WrappedID3D12CommandQueue *> m_Queues;
   rdcarray<ID3D12Fence *> m_QueueFences;
+  rdcarray<ID3D12Fence *> m_RetiredCaptureSyncFences;
 
   // if we've called ReplayWorkWaitForIdle since the last replay or internal work
   bool m_WaitedForIdleAfterReplay = false;
@@ -955,6 +956,19 @@ private:
   Threading::CriticalSection m_SparseLock;
   std::unordered_set<ResourceId> m_SparseResources;
   std::unordered_set<ResourceId> m_SparseHeaps;
+
+  struct PlacedResourceTrackingInfo
+  {
+    ResourceId heapId;
+    uint64_t begin = 0;
+    uint64_t end = ~0ULL;
+    bool isTexture = false;
+    bool active = false;
+  };
+  Threading::CriticalSection m_PlacedResourceStateLock;
+  std::unordered_map<ResourceId, PlacedResourceTrackingInfo> m_PlacedResourceStates;
+  std::unordered_map<ResourceId, rdcarray<ResourceId>> m_PlacedResourcesByHeap;
+  bool m_HasPlacedResources = false;
 
   Threading::CriticalSection m_WrapDeduplicateLock;
 
@@ -1322,6 +1336,18 @@ public:
   static const int initialStateMaxBatch = 100;
   int initStateCurBatch;
   ID3D12GraphicsCommandListX *initStateCurList;
+
+  bool m_PreparingInitialStates = false;
+  ID3D12Fence *m_InitStateBreadcrumbFence = NULL;
+  uint64_t m_InitStateBreadcrumbCounter = 0;
+  rdcarray<rdcstr> m_CurInitStateListDiag;
+  std::unordered_map<ID3D12CommandList *, rdcarray<rdcstr>> m_PendingInitStateListDiags;
+  rdcarray<rdcpair<uint64_t, rdcarray<rdcstr>>> m_SubmittedInitStateListDiags;
+  void RecordInitialStateDiag(const rdcstr &entry)
+  {
+    if(m_PreparingInitialStates)
+      m_CurInitStateListDiag.push_back(entry);
+  }
 
   // ExecuteLists may issue this many command lists together. If more than this are
   // pending at once then they will be split up and issued in multiple calls.
@@ -1742,6 +1768,14 @@ public:
     SCOPED_LOCK(m_SparseLock);
     m_SparseHeaps.insert(heap);
   }
+
+  bool HasPlacedResources() const { return m_HasPlacedResources; }
+  void RegisterPlacedResource(ResourceId id, ResourceId heapId, uint64_t begin, uint64_t end,
+                              bool isTexture, bool needsInitBeforeRead);
+  void UnregisterPlacedResource(ResourceId id);
+  void UnregisterPlacedHeap(ResourceId heapId);
+  void ApplyPlacedResourceOps(const rdcarray<rdcpair<ResourceId, bool>> &ops);
+  bool IsPlacedResourceActive(ResourceId id);
 
   void UploadBLASBufferAddresses();
   ID3D12Resource *GetBLASAddressBufferResource() const { return m_blasAddressBufferResource; }

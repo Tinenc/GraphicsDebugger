@@ -622,12 +622,12 @@ HRESULT WrappedID3D12Device::CreateResource(
        chunkType == D3D12Chunk::Device_CreateReservedResource1 ||
        chunkType == D3D12Chunk::Device_CreateReservedResource2)
     {
-      const UINT pageSize = 64 * 1024;
+      const UINT64 pageSize = 64 * 1024;
 
       if(desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
       {
         record->sparseTable = new Sparse::PageTable;
-        record->sparseTable->Initialise(desc.Width, pageSize);
+        record->sparseTable->Initialise(desc.Width, (uint32_t)pageSize);
       }
       else
       {
@@ -648,7 +648,8 @@ HRESULT WrappedID3D12Device::CreateResource(
                   mipTail.NumStandardMips, mipTail.NumPackedMips, desc.MipLevels);
         record->sparseTable = new Sparse::PageTable;
         record->sparseTable->Initialise(
-            {(uint32_t)desc.Width, desc.Height, texDepth}, desc.MipLevels, texSlices, pageSize,
+            {(uint32_t)desc.Width, desc.Height, texDepth}, desc.MipLevels, texSlices,
+            (uint32_t)pageSize,
             {tileShape.WidthInTexels, tileShape.HeightInTexels, tileShape.DepthInTexels},
             mipTail.NumStandardMips, mipTail.StartTileIndexInOverallResource * pageSize,
             (mipTail.StartTileIndexInOverallResource + mipTail.NumTilesForPackedMips) * pageSize,
@@ -663,7 +664,25 @@ HRESULT WrappedID3D12Device::CreateResource(
 
     record->AddChunk(scope.Get());
     if(pHeap)
+    {
       record->AddParent(GetRecord(pHeap));
+
+      D3D12_RESOURCE_ALLOCATION_INFO allocInfo = m_pDevice->GetResourceAllocationInfo(0, 1, &desc0);
+      uint64_t begin = HeapOffset;
+      uint64_t end = (allocInfo.SizeInBytes == ~0ULL || begin > ~0ULL - allocInfo.SizeInBytes)
+                         ? ~0ULL
+                         : (begin + allocInfo.SizeInBytes);
+      bool isTexture = (desc0.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+      bool needsInitBeforeRead =
+          isTexture &&
+          ((desc0.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0 ||
+           desc0.SampleDesc.Count > 1 ||
+           (InitialLayout.IsLayout() &&
+            InitialLayout.ToLayout() == D3D12_BARRIER_LAYOUT_UNDEFINED));
+      RegisterPlacedResource(wrapped->GetResourceID(), GetResID(pHeap), begin, end, isTexture,
+                             needsInitBeforeRead);
+    }
 
     // all resources are marked dirty here, but we will skip the bytes of initial contents for
     // sparse buffers (only the sparse tables get serialised) and initial contents entirely for

@@ -458,6 +458,7 @@ HRESULT WrappedID3D12GraphicsCommandList::ResetInternal(ID3D12CommandAllocator *
 
     m_ListRecord->cmdInfo->allocRecord = GetRecord(pAllocator);
     m_ListRecord->cmdInfo->alloc = m_ListRecord->cmdInfo->allocRecord->cmdInfo->alloc;
+    m_ListRecord->cmdInfo->placedOps.clear();
 
     {
       CACHE_THREAD_SERIALISER();
@@ -702,6 +703,24 @@ void WrappedID3D12GraphicsCommandList::ResourceBarrier(UINT NumBarriers,
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
 
     m_ListRecord->cmdInfo->barriers.barriers.append(pBarriers, NumBarriers);
+    for(UINT i = 0; i < NumBarriers; i++)
+    {
+      if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+      {
+        RecordPlacedResourceOp(pBarriers[i].Transition.pResource);
+      }
+      else if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+      {
+        if(pBarriers[i].Aliasing.pResourceAfter)
+          RecordPlacedResourceOp(pBarriers[i].Aliasing.pResourceAfter, true);
+        else if(pBarriers[i].Aliasing.pResourceBefore)
+          RecordPlacedResourceOp(pBarriers[i].Aliasing.pResourceBefore, false);
+      }
+      else if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+      {
+        RecordPlacedResourceOp(pBarriers[i].UAV.pResource);
+      }
+    }
   }
 }
 
@@ -1690,6 +1709,7 @@ void WrappedID3D12GraphicsCommandList::OMSetRenderTargets(
       {
         m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
         m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+        RecordPlacedResourceOpById(desc->GetResResourceId());
         desc++;
       }
     }
@@ -1700,6 +1720,7 @@ void WrappedID3D12GraphicsCommandList::OMSetRenderTargets(
         D3D12Descriptor *desc = GetWrapped(pRenderTargetDescriptors[i]);
         m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
         m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+        RecordPlacedResourceOpById(desc->GetResResourceId());
       }
     }
 
@@ -1708,6 +1729,7 @@ void WrappedID3D12GraphicsCommandList::OMSetRenderTargets(
       D3D12Descriptor *desc = GetWrapped(*pDepthStencilDescriptor);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
     }
   }
 }
@@ -3804,6 +3826,7 @@ void WrappedID3D12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandList *
     CmdListRecordingInfo *src = record->bakedCommands->cmdInfo;
     dst->boundDescs.append(src->boundDescs);
     dst->dirtied.insert(src->dirtied.begin(), src->dirtied.end());
+    dst->placedOps.append(src->placedOps);
 
     dst->bundles.push_back(record);
   }
@@ -4984,6 +5007,7 @@ void WrappedID3D12GraphicsCommandList::ClearDepthStencilView(
       D3D12Descriptor *desc = GetWrapped(DepthStencilView);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_Read);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
     }
   }
 }
@@ -5103,6 +5127,7 @@ void WrappedID3D12GraphicsCommandList::ClearRenderTargetView(
       D3D12Descriptor *desc = GetWrapped(RenderTargetView);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_Read);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
     }
   }
 }
@@ -5212,6 +5237,7 @@ void WrappedID3D12GraphicsCommandList::ClearUnorderedAccessViewUint(
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
 
       m_ListRecord->MarkResourceFrameReferenced(GetResID(pResource), eFrameRef_PartialWrite);
+      RecordPlacedResourceOp(pResource);
     }
   }
 }
@@ -5321,6 +5347,7 @@ void WrappedID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat(
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
 
       m_ListRecord->MarkResourceFrameReferenced(GetResID(pResource), eFrameRef_PartialWrite);
+      RecordPlacedResourceOp(pResource);
     }
   }
 }
@@ -5411,6 +5438,7 @@ void WrappedID3D12GraphicsCommandList::DiscardResource(ID3D12Resource *pResource
 
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pResource), eFrameRef_PartialWrite);
+    RecordPlacedResourceOp(pResource);
   }
 }
 
@@ -5519,6 +5547,7 @@ void WrappedID3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource *pDstBuff
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstBuffer), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcBuffer), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstBuffer);
   }
 }
 
@@ -5677,6 +5706,7 @@ void WrappedID3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COP
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDst->pResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrc->pResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDst->pResource);
   }
 }
 
@@ -5791,6 +5821,7 @@ void WrappedID3D12GraphicsCommandList::CopyResource(ID3D12Resource *pDstResource
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstResource);
   }
 }
 
@@ -5893,6 +5924,7 @@ void WrappedID3D12GraphicsCommandList::ResolveSubresource(ID3D12Resource *pDstRe
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstResource);
   }
 }
 

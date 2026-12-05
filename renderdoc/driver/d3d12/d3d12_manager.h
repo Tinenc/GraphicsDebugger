@@ -549,6 +549,9 @@ struct CmdListRecordingInfo
 
   // bundles executed
   rdcarray<D3D12ResourceRecord *> bundles;
+
+  // ordered placed-resource activation/deactivation ops (second == true -> activate, false -> deactivate)
+  rdcarray<rdcpair<ResourceId, bool>> placedOps;
 };
 
 class WrappedID3D12Resource;
@@ -698,6 +701,7 @@ struct D3D12ResourceRecord : public ResourceRecord
     cmdInfo->dirtied.swap(bakedCommands->cmdInfo->dirtied);
     cmdInfo->boundDescs.swap(bakedCommands->cmdInfo->boundDescs);
     cmdInfo->bundles.swap(bakedCommands->cmdInfo->bundles);
+    cmdInfo->placedOps.swap(bakedCommands->cmdInfo->placedOps);
     bakedCommands->cmdInfo->forceMapsListEvent = cmdInfo->forceMapsListEvent;
     bakedCommands->cmdInfo->alloc = cmdInfo->alloc;
     bakedCommands->cmdInfo->allocRecord = cmdInfo->allocRecord;

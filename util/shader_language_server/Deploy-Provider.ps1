@@ -8,9 +8,33 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot "provider.json") -Raw | ConvertFrom-Json
-$python = Join-Path $repoRoot "replaylab\.venv\Scripts\python.exe"
-if (-not (Test-Path -LiteralPath $python)) {
-    $pythonCommand = Get-Command python.exe -ErrorAction Stop
+$python = $null
+foreach ($candidate in @(
+    $env:BREAD_BUILD_PYTHON,
+    (Join-Path $repoRoot "replaylab\.venv\Scripts\python.exe"),
+    (Join-Path $repoRoot "replaylab\output\build-inputs\environment\Scripts\python.exe")
+)) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+        $python = $candidate
+        break
+    }
+}
+if (-not $python) {
+    $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        $resolved = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $resolved -and (Test-Path -LiteralPath $resolved.Trim())) {
+            $python = $resolved.Trim()
+        }
+    }
+}
+if (-not $python) {
+    $pythonCommand = Get-Command python.exe -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and ($_.Source -notmatch '\\Microsoft\\WindowsApps\\python\.exe$') } |
+        Select-Object -First 1
+    if (-not $pythonCommand) {
+        throw "No usable Python interpreter found (skipped WindowsApps alias). Install Python 3 or set BREAD_BUILD_PYTHON."
+    }
     $python = $pythonCommand.Source
 }
 $script = Join-Path $PSScriptRoot "deploy_provider.py"

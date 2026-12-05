@@ -1967,6 +1967,8 @@ WrappedID3D12Device::~WrappedID3D12Device()
   DeviceWaitForIdle();
   for(size_t i = 0; i < m_QueueFences.size(); i++)
     SAFE_RELEASE(m_QueueFences[i]);
+  for(size_t i = 0; i < m_RetiredCaptureSyncFences.size(); i++)
+    SAFE_RELEASE(m_RetiredCaptureSyncFences[i]);
 
   for(auto it = m_UploadBuffers.begin(); it != m_UploadBuffers.end(); ++it)
   {
@@ -1981,6 +1983,7 @@ WrappedID3D12Device::~WrappedID3D12Device()
   DestroyInternalResources();
 
   SAFE_RELEASE(m_Queue);
+  SAFE_RELEASE(m_InitStateBreadcrumbFence);
 
   if(m_DeviceRecord)
   {
@@ -4085,6 +4088,151 @@ void WrappedID3D12Device::ApplyBarriers(BarrierSet &barriers)
   GetResourceManager()->ApplyBarriers(barriers, m_ResourceStates);
 }
 
+void WrappedID3D12Device::RegisterPlacedResource(ResourceId id, ResourceId heapId, uint64_t begin,
+                                                 uint64_t end, bool isTexture,
+                                                 bool needsInitBeforeRead)
+{
+  if(id == ResourceId() || heapId == ResourceId())
+    return;
+
+  SCOPED_LOCK(m_PlacedResourceStateLock);
+  m_HasPlacedResources = true;
+
+  rdcarray<ResourceId> &siblings = m_PlacedResourcesByHeap[heapId];
+  bool hasActiveOverlap = false;
+  if(isTexture && !needsInitBeforeRead)
+  {
+    for(size_t i = 0; i < siblings.size(); i++)
+    {
+      auto it = m_PlacedResourceStates.find(siblings[i]);
+      if(it != m_PlacedResourceStates.end() && it->second.active && begin < it->second.end &&
+         it->second.begin < end)
+      {
+        hasActiveOverlap = true;
+        break;
+      }
+    }
+  }
+
+  PlacedResourceTrackingInfo info;
+  info.heapId = heapId;
+  info.begin = begin;
+  info.end = end;
+  info.isTexture = isTexture;
+  info.active = isTexture && !needsInitBeforeRead && !hasActiveOverlap;
+
+  m_PlacedResourceStates[id] = info;
+  siblings.push_back(id);
+}
+
+void WrappedID3D12Device::UnregisterPlacedResource(ResourceId id)
+{
+  if(!m_HasPlacedResources || id == ResourceId())
+    return;
+
+  SCOPED_LOCK(m_PlacedResourceStateLock);
+  auto it = m_PlacedResourceStates.find(id);
+  if(it == m_PlacedResourceStates.end())
+    return;
+
+  ResourceId heapId = it->second.heapId;
+  m_PlacedResourceStates.erase(it);
+
+  auto heapIt = m_PlacedResourcesByHeap.find(heapId);
+  if(heapIt != m_PlacedResourcesByHeap.end())
+  {
+    heapIt->second.removeOne(id);
+    if(heapIt->second.empty())
+      m_PlacedResourcesByHeap.erase(heapIt);
+  }
+}
+
+void WrappedID3D12Device::UnregisterPlacedHeap(ResourceId heapId)
+{
+  if(!m_HasPlacedResources || heapId == ResourceId())
+    return;
+
+  SCOPED_LOCK(m_PlacedResourceStateLock);
+  auto heapIt = m_PlacedResourcesByHeap.find(heapId);
+  if(heapIt == m_PlacedResourcesByHeap.end())
+    return;
+
+  for(size_t i = 0; i < heapIt->second.size(); i++)
+    m_PlacedResourceStates.erase(heapIt->second[i]);
+
+  m_PlacedResourcesByHeap.erase(heapIt);
+}
+
+void WrappedID3D12Device::ApplyPlacedResourceOps(const rdcarray<rdcpair<ResourceId, bool>> &ops)
+{
+  if(!m_HasPlacedResources || ops.empty())
+    return;
+
+  rdcarray<ResourceId> newlyActivatedTextures;
+
+  {
+    SCOPED_LOCK(m_PlacedResourceStateLock);
+
+    for(size_t i = 0; i < ops.size(); i++)
+    {
+      ResourceId id = ops[i].first;
+      bool activate = ops[i].second;
+
+      auto it = m_PlacedResourceStates.find(id);
+      if(it == m_PlacedResourceStates.end())
+        continue;
+
+      if(!activate)
+      {
+        it->second.active = false;
+        continue;
+      }
+
+      if(!it->second.active)
+      {
+        it->second.active = true;
+        if(it->second.isTexture)
+          newlyActivatedTextures.push_back(id);
+
+        auto heapIt = m_PlacedResourcesByHeap.find(it->second.heapId);
+        if(heapIt != m_PlacedResourcesByHeap.end())
+        {
+          const rdcarray<ResourceId> &siblings = heapIt->second;
+          for(size_t s = 0; s < siblings.size(); s++)
+          {
+            ResourceId otherId = siblings[s];
+            if(otherId == id)
+              continue;
+
+            auto otherIt = m_PlacedResourceStates.find(otherId);
+            if(otherIt != m_PlacedResourceStates.end() && otherIt->second.active &&
+               it->second.begin < otherIt->second.end && otherIt->second.begin < it->second.end)
+            {
+              otherIt->second.active = false;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for(size_t i = 0; i < newlyActivatedTextures.size(); i++)
+    GetResourceManager()->MarkDirtyResource(newlyActivatedTextures[i]);
+}
+
+bool WrappedID3D12Device::IsPlacedResourceActive(ResourceId id)
+{
+  if(!m_HasPlacedResources)
+    return true;
+
+  SCOPED_LOCK(m_PlacedResourceStateLock);
+  auto it = m_PlacedResourceStates.find(id);
+  if(it == m_PlacedResourceStates.end())
+    return true;
+
+  return it->second.active;
+}
+
 void WrappedID3D12Device::ReleaseSwapchainResources(IDXGISwapper *swapper, UINT QueueCount,
                                                     IUnknown *const *ppPresentQueue,
                                                     IUnknown **unwrappedQueues)
@@ -5254,19 +5402,30 @@ void WrappedID3D12Device::StartFrameCapture(DeviceOwnedWindow devWnd)
     GetResourceManager()->GetRTManager()->TickASManagement();
     GetResourceManager()->GetRTManager()->FlushDiskCacheThread();
 
+    if(m_InitStateBreadcrumbFence == NULL)
+    {
+      GetReal()->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                             (void **)&m_InitStateBreadcrumbFence);
+    }
+    m_PreparingInitialStates = true;
+    m_CurInitStateListDiag.clear();
+    m_PendingInitStateListDiags.clear();
+    m_SubmittedInitStateListDiags.clear();
+
     GetResourceManager()->PrepareInitialContents();
 
     if(initStateCurList)
     {
-      // close the final list
-      initStateCurList->Close();
+      CloseInitialStateList();
     }
 
-    initStateCurBatch = 0;
-    initStateCurList = NULL;
-
     ExecuteLists(NULL, true);
-    if(!FlushLists())
+    const bool initFlushed = FlushLists();
+    m_PreparingInitialStates = false;
+    m_CurInitStateListDiag.clear();
+    m_PendingInitStateListDiags.clear();
+    m_SubmittedInitStateListDiags.clear();
+    if(!initFlushed)
       return;
 
     RDCDEBUG("Attempting capture");
@@ -7647,10 +7806,89 @@ bool WrappedID3D12Device::DeviceWaitForIdle()
 {
   if(HasFatalError())
     return false;
-  // Capture and structured export do not create replay queue fences. Preserve their existing
+  if(m_QueueFences.empty() && IsCaptureMode(m_State))
+  {
+    if(m_Queues.empty())
+    {
+      m_ReplayDescriptorWorkPending = false;
+      return true;
+    }
+
+    rdcarray<ID3D12Fence *> fences;
+    rdcarray<HANDLE> events;
+    fences.reserve(m_Queues.size());
+    events.reserve(m_Queues.size());
+
+    for(size_t i = 0; i < m_Queues.size(); i++)
+    {
+      if(m_Queues[i] == NULL || m_Queues[i]->GetReal() == NULL)
+        continue;
+
+      ID3D12Fence *fence = NULL;
+      HRESULT fhr = m_pDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                           (void **)&fence);
+      if(FAILED(fhr) || fence == NULL)
+      {
+        SAFE_RELEASE(fence);
+        continue;
+      }
+
+      HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+      if(ev == NULL)
+      {
+        SAFE_RELEASE(fence);
+        continue;
+      }
+
+      if(FAILED(m_Queues[i]->GetReal()->Signal(fence, 1)) ||
+         FAILED(fence->SetEventOnCompletion(1, ev)))
+      {
+        CloseHandle(ev);
+        const uint64_t completed = fence->GetCompletedValue();
+        if(completed >= 1 && completed != ~0ULL)
+          SAFE_RELEASE(fence);
+        else
+          m_RetiredCaptureSyncFences.push_back(fence);
+        continue;
+      }
+
+      fences.push_back(fence);
+      events.push_back(ev);
+    }
+
+    for(size_t base = 0; base < events.size(); base += MAXIMUM_WAIT_OBJECTS)
+    {
+      DWORD batchCount = (DWORD)RDCMIN((size_t)MAXIMUM_WAIT_OBJECTS, events.size() - base);
+      WaitForMultipleObjects(batchCount, &events[base], TRUE, 2000);
+    }
+
+    for(size_t i = 0; i < fences.size(); i++)
+    {
+      CloseHandle(events[i]);
+      const uint64_t completed = fences[i]->GetCompletedValue();
+      if(completed >= 1 && completed != ~0ULL)
+      {
+        SAFE_RELEASE(fences[i]);
+      }
+      else
+      {
+        RDCWARN("Capture queue sync timed out or incomplete (completed=%llu); retiring fence safely",
+                (unsigned long long)completed);
+        m_RetiredCaptureSyncFences.push_back(fences[i]);
+      }
+    }
+
+    HRESULT hr = m_pDevice->GetDeviceRemovedReason();
+    CHECK_HR(this, hr);
+    if(FAILED(hr))
+      return false;
+
+    m_ReplayDescriptorWorkPending = false;
+    return true;
+  }
+  // Structured export does not create replay queue fences. Preserve its existing
   // empty-fence no-op; an incomplete replay fence table must never authorise memory reuse.
-  if(m_QueueFences.empty() &&
-     (m_Queues.empty() || IsCaptureMode(m_State) || IsStructuredExporting(m_State)))
+  if(m_QueueFences.empty() && (m_Queues.empty() || IsStructuredExporting(m_State)))
   {
     m_ReplayDescriptorWorkPending = false;
     return true;
@@ -7789,9 +8027,15 @@ ID3D12GraphicsCommandListX *WrappedID3D12Device::GetNewList()
 
 ID3D12GraphicsCommandListX *WrappedID3D12Device::GetInitialStateList()
 {
-  if(initStateCurBatch >= initialStateMaxBatch)
+  const int maxBatch = (IsCaptureMode(m_State) && m_PreparingInitialStates) ? 25 : initialStateMaxBatch;
+  if(initStateCurBatch >= maxBatch)
   {
     CloseInitialStateList();
+    if(IsCaptureMode(m_State) && m_InternalCmds.pendingcmds.size() >= 16)
+    {
+      ExecuteLists(NULL, true);
+      FlushLists();
+    }
   }
 
   if(initStateCurList == NULL)
@@ -7826,7 +8070,13 @@ void WrappedID3D12Device::ReturnStolenList(ID3D12GraphicsCommandListX *list)
 void WrappedID3D12Device::CloseInitialStateList()
 {
   ScopedReplayTimingSection timing(ReplayTimingSection::InitialListClose);
-  D3D12MarkerRegion::End(initStateCurList);
+  if(IsReplayMode(m_State))
+    D3D12MarkerRegion::End(initStateCurList);
+  if(m_PreparingInitialStates && initStateCurList)
+  {
+    m_PendingInitStateListDiags[(ID3D12CommandList *)initStateCurList].swap(m_CurInitStateListDiag);
+    m_CurInitStateListDiag.clear();
+  }
   const HRESULT closeResult = initStateCurList->Close();
   if(FAILED(closeResult))
   {
@@ -7879,12 +8129,39 @@ void WrappedID3D12Device::ExecuteLists(WrappedID3D12CommandQueue *queue, bool In
   if(queue == NULL)
     queue = GetQueue();
 
-  for(size_t i = 0; i < cmds.size(); i += executeListsMaxSize)
+  if(IsCaptureMode(m_State) && m_PreparingInitialStates && m_InitStateBreadcrumbFence != NULL)
   {
-    UINT cmdCount = RDCMIN(executeListsMaxSize, (UINT)(cmds.size() - i));
-    AddReplayTimingCounter(ReplayTimingCounter::InternalListsSubmitted, cmdCount);
-    queue->ExecuteCommandListsInternal(cmdCount, &cmds[i], InFrameCaptureBoundary, false,
-                                      descriptorIndependent);
+    for(size_t i = 0; i < cmds.size(); i++)
+    {
+      AddReplayTimingCounter(ReplayTimingCounter::InternalListsSubmitted, 1);
+      queue->ExecuteCommandListsInternal(1, &cmds[i], InFrameCaptureBoundary, false,
+                                         descriptorIndependent);
+      const uint64_t fenceVal = ++m_InitStateBreadcrumbCounter;
+      queue->GetReal()->Signal(m_InitStateBreadcrumbFence, fenceVal);
+
+      rdcarray<rdcstr> diag;
+      auto it = m_PendingInitStateListDiags.find(cmds[i]);
+      if(it != m_PendingInitStateListDiags.end())
+      {
+        diag.swap(it->second);
+        m_PendingInitStateListDiags.erase(it);
+      }
+      else
+      {
+        diag.push_back("[Internal helper command list]");
+      }
+      m_SubmittedInitStateListDiags.push_back(make_rdcpair(fenceVal, diag));
+    }
+  }
+  else
+  {
+    for(size_t i = 0; i < cmds.size(); i += executeListsMaxSize)
+    {
+      UINT cmdCount = RDCMIN(executeListsMaxSize, (UINT)(cmds.size() - i));
+      AddReplayTimingCounter(ReplayTimingCounter::InternalListsSubmitted, cmdCount);
+      queue->ExecuteCommandListsInternal(cmdCount, &cmds[i], InFrameCaptureBoundary, false,
+                                         descriptorIndependent);
+    }
   }
 
   m_InternalCmds.submittedcmds.append(m_InternalCmds.pendingcmds);
@@ -7899,7 +8176,35 @@ bool WrappedID3D12Device::FlushLists(bool forceSync)
   if(!m_InternalCmds.submittedcmds.empty() || forceSync)
   {
     if(!QueueWaitForIdle(m_Queue, m_WFIFence))
+    {
+      if(IsCaptureMode(m_State) && m_PreparingInitialStates && m_InitStateBreadcrumbFence != NULL &&
+         !m_SubmittedInitStateListDiags.empty())
+      {
+        const uint64_t completed = m_InitStateBreadcrumbFence->GetCompletedValue();
+        RDCERR(
+            "InitialState GPU fault diagnostics: submitted %zu lists (fence %llu..%llu), "
+            "lastCompleted=%llu",
+            m_SubmittedInitStateListDiags.size(),
+            (unsigned long long)m_SubmittedInitStateListDiags.front().first,
+            (unsigned long long)m_SubmittedInitStateListDiags.back().first,
+            (unsigned long long)completed);
+        for(size_t i = 0; i < m_SubmittedInitStateListDiags.size(); i++)
+        {
+          const uint64_t listFence = m_SubmittedInitStateListDiags[i].first;
+          if(completed != ~0ULL && listFence != completed + 1)
+            continue;
+
+          const rdcarray<rdcstr> &entries = m_SubmittedInitStateListDiags[i].second;
+          RDCERR("  Candidate InitialState list (fence=%llu, %zu entries):",
+                 (unsigned long long)listFence, entries.size());
+          for(size_t e = 0; e < entries.size(); e++)
+            RDCERR("    [%zu] %s", e, entries[e].c_str());
+        }
+      }
       return false;
+    }
+
+    m_SubmittedInitStateListDiags.clear();
 
     if(!m_InternalCmds.submittedcmds.empty())
       m_InternalCmds.freecmds.append(m_InternalCmds.submittedcmds);
