@@ -29,6 +29,8 @@
 #include <windows.h>
 #include <string>
 #include <vector>
+#include <set>
+#include <map>
 #include "miniz/miniz.h"
 #include "resource.h"
 
@@ -777,6 +779,107 @@ private:
   std::string debuglog;
   std::string opts;
 
+// AppInit_DLLs is no longer applied reliably by the Windows 11 26H2 loader. On Steam Delta Force
+// the shim only reaches the first Shipping.exe instantiation, and the two self-restarts are lost.
+// Watch for new processes matching the configured path and inject directly from this long-lived
+// globalhook host. This covers every restart regardless of how the game creates its child.
+struct GlobalHookWatchdog
+{
+  struct Target
+  {
+    uint32_t attempts = 0;
+    uint32_t lastAttemptTick = 0;
+  };
+
+  std::wstring pathmatch;
+  std::string capfile;
+  CaptureOptions opts;
+  volatile bool stop = false;
+  std::map<uint32_t, Target> targets;
+  HANDLE thread = NULL;
+
+  static DWORD WINAPI ThreadEntry(LPVOID p)
+  {
+    ((GlobalHookWatchdog *)p)->Run();
+    return 0;
+  }
+
+  static std::wstring Lower(std::wstring s)
+  {
+    for(size_t i = 0; i < s.size(); i++)
+      if(s[i] >= L'A' && s[i] <= L'Z')
+        s[i] = L'a' + (s[i] - L'A');
+      else if(s[i] == L'/')
+        s[i] = L'\\';
+    return s;
+  }
+
+  void Run()
+  {
+    const std::wstring match = Lower(pathmatch);
+    HMODULE rdoc = GetModuleHandleA("TinecmaTool.dll");
+    if(!rdoc)
+      return;
+
+    typedef ExecuteResult(RENDERDOC_CC * PFN_INJECT)(uint32_t, const rdcarray<EnvironmentModification> &,
+                                                    const rdcstr &, const CaptureOptions &, bool);
+    PFN_INJECT inject =
+        (PFN_INJECT)GetProcAddress((HMODULE)rdoc, "RENDERDOC_InjectIntoProcess");
+    if(!inject)
+      return;
+
+    while(!stop)
+    {
+      uint32_t now = GetTickCount();
+      HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if(snap != INVALID_HANDLE_VALUE)
+      {
+        PROCESSENTRY32W pe = {};
+        pe.dwSize = sizeof(pe);
+        if(Process32FirstW(snap, &pe))
+        {
+          do
+          {
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if(!proc)
+              continue;
+
+            wchar_t path[1024] = {};
+            DWORD len = 1024;
+            BOOL ok = QueryFullProcessImageNameW(proc, 0, path, &len);
+            CloseHandle(proc);
+
+            if(!ok || Lower(std::wstring(path, len)) != match)
+              continue;
+
+            Target &target = targets[pe.th32ProcessID];
+            // ACE can transiently deny VirtualAllocEx during process creation. Retry with a
+            // short backoff until the injection succeeds or the process disappears.
+            if(target.attempts >= 30 || now - target.lastAttemptTick < 200)
+              continue;
+
+            target.attempts++;
+            target.lastAttemptTick = now;
+            rdcstr capfileStr(capfile.c_str(), capfile.size());
+            ExecuteResult res = inject(pe.th32ProcessID, {}, capfileStr, opts, false);
+            std::cerr << "globalhook watchdog: inject pid " << pe.th32ProcessID << " attempt "
+                      << target.attempts << " result " << (uint32_t)res.result.code << " ident "
+                      << res.ident << std::endl;
+            if(res.result.code == ResultCode::Succeeded)
+              target.attempts = 30;
+          } while(Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+      }
+
+      for(int i = 0; i < 20 && !stop; i++)
+        Sleep(10);
+    }
+  }
+};
+
+GlobalHookWatchdog g_Watchdog;
+
 public:
   GlobalHookCommand() {}
   virtual void AddOptions(cmdline::parser &parser)
@@ -867,6 +970,16 @@ public:
         static_assert(sizeof(CaptureOptions) <= sizeof(shimdata->opts),
                       "ShimData options is too small");
 
+        // Start the process watchdog alongside the shim-based AppInit hook. The shim alone is
+        // unreliable on 26H2, so cover Shipping self-restarts by direct injection from the host.
+        g_Watchdog.pathmatch = wpathmatch;
+        g_Watchdog.capfile = capfile;
+        g_Watchdog.opts = cmdopts;
+        g_Watchdog.stop = false;
+        g_Watchdog.thread = CreateThread(NULL, 0, GlobalHookWatchdog::ThreadEntry,
+                                         (LPVOID)&g_Watchdog, 0, NULL);
+        std::cerr << "globalhook watchdog started" << std::endl;
+
         // wait until a write comes in over the pipe
         char buf[16] = {0};
         DWORD read = 0;
@@ -887,6 +1000,14 @@ public:
     }
 
     CloseHandle(pipe);
+
+    g_Watchdog.stop = true;
+    if(g_Watchdog.thread)
+    {
+      WaitForSingleObject(g_Watchdog.thread, 1000);
+      CloseHandle(g_Watchdog.thread);
+      g_Watchdog.thread = NULL;
+    }
 
     return 0;
   }

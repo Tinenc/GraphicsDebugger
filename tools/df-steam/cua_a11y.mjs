@@ -1,0 +1,11 @@
+import {spawn} from 'node:child_process';
+const exe='C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_modules\\@oai\\cua\\bin\\windows\\codex-computer-use.exe';
+const p=spawn(exe,[],{stdio:['pipe','pipe','pipe'],env:{...process.env,CODEX_CLI_PATH:'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe'}});
+let buf='';
+p.stdout.on('data',d=>{ buf+=d.toString(); let i; while((i=buf.indexOf('\n'))>=0){ const l=buf.slice(0,i); buf=buf.slice(i+1); if(!l.trim()||!l.startsWith('{'))continue; try{const j=JSON.parse(l); if(j.result) console.log("RESULT",JSON.stringify(j.result).slice(0,20000)); if(j.ok===false)console.log('ERR',JSON.stringify(j).slice(0,800));}catch(e){}}});
+p.stderr.on('data',d=>{const s=d.toString(); if(!s.includes('FrameArrived')) console.log('ERR',s.slice(0,300));});
+let id=0;
+const req=(method,params={},meta={})=>p.stdin.write(JSON.stringify({window_protocol_version:1,id:++id,method,params,meta})+'\n');
+const w={id:7082848,title:'三角洲行动',app:'process:C:\\Program Files (x86)\\Steam\\steamapps\\common\\Delta Force\\Launcher\\df_launcher.exe'};
+req('get_window_state',{window:w,include_screenshot:false,include_text:true},{'x-oai-cua-approved-app':'df_launcher.exe'});
+setTimeout(()=>p.kill(),10000);

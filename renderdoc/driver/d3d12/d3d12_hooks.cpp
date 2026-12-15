@@ -897,13 +897,21 @@ private:
 
     return ret;
   }
-
+public:
   static HRESULT WINAPI D3D12CreateDevice_hook(IUnknown *pAdapter,
                                                D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid,
                                                void **ppDevice)
   {
     LogGraphicsCreationCaller("D3D12CreateDevice", GRAPHICS_DIAGNOSTICS_CALLER());
-    PFN_D3D12_CREATE_DEVICE createFunc = d3d12hooks.CreateDevice();
+    // Proxy mode: the game's d3d12.dll is our proxy, so resolve the real
+    // implementation from the system DLL to avoid routing back into the proxy.
+    char sysPath[MAX_PATH];
+    GetSystemDirectoryA(sysPath, MAX_PATH);
+    strcat_s(sysPath, "\\d3d12.dll");
+    HMODULE sysD3D12 = LoadLibraryA(sysPath);
+    PFN_D3D12_CREATE_DEVICE createFunc =
+        sysD3D12 ? (PFN_D3D12_CREATE_DEVICE)GetProcAddress(sysD3D12, "D3D12CreateDevice")
+                 : d3d12hooks.CreateDevice();
 
     if(!createFunc)
     {
@@ -930,6 +938,7 @@ private:
         (uint32_t)MinimumFeatureLevel);
     return ret;
   }
+private:
 
   static HRESULT WINAPI D3D12EnableExperimentalFeatures_hook(UINT NumFeatures, const IID *pIIDs,
                                                              void *pConfigurationStructs,
@@ -1045,4 +1054,13 @@ HRESULT STDMETHODCALLTYPE WrappedID3D12DeviceFactory::GetConfigurationInterface(
           ToStr(iid).c_str(), SUCCEEDED(real) ? "did" : "did not", real);
 
   return E_NOINTERFACE;
+}
+
+// Steam-Cod style proxy bridge: d3d12.dll proxy forwards D3D12CreateDevice here,
+// bypassing the game's delay-import IAT (which ACE may protect).
+extern "C" __declspec(dllexport) HRESULT WINAPI
+TINECMATOOL_D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel,
+                              REFIID riid, void **ppDevice)
+{
+  return D3D12Hook::D3D12CreateDevice_hook(pAdapter, MinimumFeatureLevel, riid, ppDevice);
 }

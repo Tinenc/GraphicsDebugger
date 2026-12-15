@@ -24,6 +24,7 @@
  ******************************************************************************/
 
 #include "core/core.h"
+#include "api/replay/apidefs.h"
 #include "hooks/hooks.h"
 #include "os/win32/graphics_diagnostics.h"
 #include "dxgi_wrapped.h"
@@ -32,6 +33,19 @@ typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY)(REFIID, void **);
 typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY2)(UINT, REFIID, void **);
 typedef HRESULT(WINAPI *PFN_GET_DEBUG_INTERFACE)(REFIID, void **);
 typedef HRESULT(WINAPI *PFN_GET_DEBUG_INTERFACE1)(UINT, REFIID, void **);
+
+static HMODULE GetSystemDXGIModule()
+{
+  static HMODULE s_hSystemDXGI = NULL;
+  if(!s_hSystemDXGI)
+  {
+    wchar_t sysDir[MAX_PATH];
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    wcscat_s(sysDir, L"\\dxgi.dll");
+    s_hSystemDXGI = LoadLibraryW(sysDir);
+  }
+  return s_hSystemDXGI;
+}
 
 MIDL_INTERFACE("9F251514-9D4D-4902-9D60-18988AB7D4B5")
 IDXGraphicsAnalysis : public IUnknown
@@ -272,13 +286,17 @@ private:
   HookedFunction<PFN_CREATE_DXGI_FACTORY2> CreateDXGIFactory2;
   HookedFunction<PFN_GET_DEBUG_INTERFACE> GetDebugInterface;
   HookedFunction<PFN_GET_DEBUG_INTERFACE1> GetDebugInterface1;
-
+public:
   static HRESULT WINAPI CreateDXGIFactory_hook(__in REFIID riid, __out void **ppFactory)
   {
     LogGraphicsCreationCaller("CreateDXGIFactory", GRAPHICS_DIAGNOSTICS_CALLER());
     if(ppFactory)
       *ppFactory = NULL;
-    HRESULT ret = dxgihooks.CreateDXGIFactory()(riid, ppFactory);
+    HMODULE sysDxgi = GetSystemDXGIModule();
+    PFN_CREATE_DXGI_FACTORY realCreate =
+        sysDxgi ? (PFN_CREATE_DXGI_FACTORY)GetProcAddress(sysDxgi, "CreateDXGIFactory")
+                : dxgihooks.CreateDXGIFactory();
+    HRESULT ret = realCreate ? realCreate(riid, ppFactory) : E_FAIL;
 
     if(SUCCEEDED(ret))
       RefCountDXGIObject::HandleWrap("CreateDXGIFactory", riid, ppFactory);
@@ -291,7 +309,11 @@ private:
     LogGraphicsCreationCaller("CreateDXGIFactory1", GRAPHICS_DIAGNOSTICS_CALLER());
     if(ppFactory)
       *ppFactory = NULL;
-    HRESULT ret = dxgihooks.CreateDXGIFactory1()(riid, ppFactory);
+    HMODULE sysDxgi = GetSystemDXGIModule();
+    PFN_CREATE_DXGI_FACTORY realCreate =
+        sysDxgi ? (PFN_CREATE_DXGI_FACTORY)GetProcAddress(sysDxgi, "CreateDXGIFactory1")
+                : dxgihooks.CreateDXGIFactory1();
+    HRESULT ret = realCreate ? realCreate(riid, ppFactory) : E_FAIL;
 
     if(SUCCEEDED(ret))
       RefCountDXGIObject::HandleWrap("CreateDXGIFactory1", riid, ppFactory);
@@ -304,7 +326,11 @@ private:
     LogGraphicsCreationCaller("CreateDXGIFactory2", GRAPHICS_DIAGNOSTICS_CALLER());
     if(ppFactory)
       *ppFactory = NULL;
-    HRESULT ret = dxgihooks.CreateDXGIFactory2()(Flags, riid, ppFactory);
+    HMODULE sysDxgi = GetSystemDXGIModule();
+    PFN_CREATE_DXGI_FACTORY2 realCreate =
+        sysDxgi ? (PFN_CREATE_DXGI_FACTORY2)GetProcAddress(sysDxgi, "CreateDXGIFactory2")
+                : dxgihooks.CreateDXGIFactory2();
+    HRESULT ret = realCreate ? realCreate(Flags, riid, ppFactory) : E_FAIL;
 
     if(SUCCEEDED(ret))
       RefCountDXGIObject::HandleWrap("CreateDXGIFactory2", riid, ppFactory);
@@ -376,3 +402,25 @@ private:
 };
 
 DXGIHook DXGIHook::dxgihooks;
+
+// Steam-Cod style proxy bridge: dxgi.dll proxy forwards factory creation here
+// so the wrapped factory reaches the game's swap chain without IAT hooks.
+extern "C" {
+
+RENDERDOC_EXPORT_API HRESULT WINAPI TINECMATOOL_CreateDXGIFactory(REFIID riid, void **ppFactory)
+{
+  return DXGIHook::CreateDXGIFactory_hook(riid, ppFactory);
+}
+
+RENDERDOC_EXPORT_API HRESULT WINAPI TINECMATOOL_CreateDXGIFactory1(REFIID riid, void **ppFactory)
+{
+  return DXGIHook::CreateDXGIFactory1_hook(riid, ppFactory);
+}
+
+RENDERDOC_EXPORT_API HRESULT WINAPI TINECMATOOL_CreateDXGIFactory2(UINT Flags, REFIID riid,
+                                                                    void **ppFactory)
+{
+  return DXGIHook::CreateDXGIFactory2_hook(Flags, riid, ppFactory);
+}
+
+} // extern "C"

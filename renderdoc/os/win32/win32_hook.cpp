@@ -147,6 +147,9 @@ bool ApplyHook(FunctionHook &hook, void **IATentry, bool &already, const char *m
     RDCLOG("Graphics IAT hook installed: module=%s moduleBase=%p import=%s!%s entry=%p hook=%p",
            moduleName, module, dllName, hook.function.c_str(), IATentry, hook.hook);
 
+  if(!strcmp(hook.function.c_str(), "NtCreateUserProcess"))
+    RDCLOG("Child-hook IAT installed: module=%s moduleBase=%p import=%s!%s entry=%p hook=%p",
+           moduleName, module, dllName, hook.function.c_str(), IATentry, hook.hook);
   return true;
 }
 
@@ -1179,6 +1182,26 @@ void LibraryHooks::EndHookRegistration()
 #endif
 
   HookAllModules();
+
+  // Log IAT-hook coverage for the child-process propagation entry points. On protected games
+  // (Steam Delta Force) the AppInit shim only reaches some Shipping instantiations, so the
+  // NtCreateUserProcess IAT hook in kernelbase.dll is the only path that can cover the
+  // self-restarts. Make its presence/absence explicit.
+  {
+    auto it = s_HookData->DllHooks.find("ntdll.dll");
+    if(it != s_HookData->DllHooks.end())
+    {
+      RDCLOG("Child-hook registrations: ntdll=%p functions=%zu", it->second.module,
+             (size_t)it->second.FunctionHooks.size());
+      for(const FunctionHook &hook : it->second.FunctionHooks)
+        RDCLOG("Child-hook registration: import=ntdll.dll!%s hook=%p orig=%p",
+               hook.function.c_str(), hook.hook, hook.orig ? *hook.orig : NULL);
+    }
+    else
+    {
+      RDCLOG("Child-hook registrations: ntdll.dll is NOT registered");
+    }
+  }
 
   if(s_HookData->missedOrdinals)
   {

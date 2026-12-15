@@ -70,6 +70,16 @@ typedef BOOL(WINAPI *PFN_CREATE_PROCESS_WITH_LOGON_W)(LPCWSTR lpUsername, LPCWST
                                                       LPSTARTUPINFOW lpStartupInfo,
                                                       LPPROCESS_INFORMATION lpProcessInformation);
 
+// NT-level process creation. Some games (and anti-cheat helpers) bypass the Win32
+// CreateProcess* family and call ntdll directly; hooking this lets us inject into
+// those children as well.
+typedef LONG(WINAPI *PFN_NT_CREATE_USER_PROCESS)(
+    PHANDLE ProcessHandle, PHANDLE ThreadHandle, ACCESS_MASK ProcessDesiredAccess,
+    ACCESS_MASK ThreadDesiredAccess, PVOID ProcessObjectAttributes, PVOID ThreadObjectAttributes,
+    ULONG ProcessFlags, ULONG ThreadFlags, PVOID ProcessParameters, PVOID CreateInfo,
+    PVOID AttributeList);
+
+
 class SysHook : LibraryHook
 {
 public:
@@ -83,6 +93,18 @@ public:
   {
     RDCLOG("Registering Win32 system hooks");
 
+    // Diagnostics for the DF/Steam global-hook chain: record which process-creation DLLs are
+    // already loaded when we apply hooks, and whether the NT entry point is resolvable.
+    {
+      HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+      HMODULE kernelbase = GetModuleHandleA("kernelbase.dll");
+      HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+      FARPROC ntCreateUserProcess =
+          ntdll ? GetProcAddress(ntdll, "NtCreateUserProcess") : NULL;
+      RDCLOG("Child-hook modules: pid=%u ntdll=%p kernelbase=%p kernel32=%p NtCreateUserProcess=%p",
+             Process::GetCurrentPID(), ntdll, kernelbase, kernel32, ntCreateUserProcess);
+    }
+
     // register libraries that we care about. We don't need a callback when they are loaded
     LibraryHooks::RegisterLibraryHook("kernel32.dll", NULL);
     LibraryHooks::RegisterLibraryHook("advapi32.dll", NULL);
@@ -91,12 +113,16 @@ public:
     LibraryHooks::RegisterLibraryHook("api-ms-win-core-processthreads-l1-1-2.dll", NULL);
     LibraryHooks::RegisterLibraryHook("ws2_32.dll", NULL);
 
+    LibraryHooks::RegisterLibraryHook("ntdll.dll", NULL);
+
     // we want to hook CreateProcess purely so that we can recursively insert our hooks (if we so
     // wish)
     CreateProcessA.Register("kernel32.dll", "CreateProcessA", CreateProcessA_hook);
     CreateProcessW.Register("kernel32.dll", "CreateProcessW", CreateProcessW_hook);
 
     CreateProcessAsUserA.Register("advapi32.dll", "CreateProcessAsUserA", CreateProcessAsUserA_hook);
+    NtCreateUserProcess.Register("ntdll.dll", "NtCreateUserProcess", NtCreateUserProcess_hook);
+
     CreateProcessAsUserW.Register("advapi32.dll", "CreateProcessAsUserW", CreateProcessAsUserW_hook);
 
     CreateProcessWithLogonW.Register("advapi32.dll", "CreateProcessWithLogonW",
@@ -147,7 +173,9 @@ private:
     }
 
     return true;
+
   }
+  HookedFunction<PFN_NT_CREATE_USER_PROCESS> NtCreateUserProcess;
   void EndRecurse() { Threading::SetTLSValue(m_RecurseSlot, NULL); }
   HookedFunction<PFN_CREATE_PROCESS_A> CreateProcessA;
   HookedFunction<PFN_CREATE_PROCESS_W> CreateProcessW;
@@ -382,6 +410,99 @@ private:
     return ShouldInject(lpApplicationName ? StringFormat::UTF82Wide(lpApplicationName).c_str() : NULL,
                         lpCommandLine ? StringFormat::UTF82Wide(lpCommandLine).c_str() : NULL);
   }
+
+  // Some protected games create their restart process via ntdll!NtCreateUserProcess
+  // directly, bypassing all CreateProcess* IAT hooks. Hook the NT entry point too so
+  // hookIntoChildren still propagates into those children.
+  static LONG WINAPI NtCreateUserProcess_hook(
+      PHANDLE ProcessHandle, PHANDLE ThreadHandle, ACCESS_MASK ProcessDesiredAccess,
+      ACCESS_MASK ThreadDesiredAccess, PVOID ProcessObjectAttributes, PVOID ThreadObjectAttributes,
+      ULONG ProcessFlags, ULONG ThreadFlags, PVOID ProcessParameters, PVOID CreateInfo,
+      PVOID AttributeList)
+  {
+    if(!syshooks.NtCreateUserProcess())
+      return (LONG)0xC0000135L;
+
+    // CreateProcessW/A hooks run on top of NtCreateUserProcess. While they are
+    // active (TLS recursion guard set) let the real call through untouched;
+    // they will inject the child themselves.
+    if(Threading::GetTLSValue(syshooks.m_RecurseSlot) != NULL)
+      return syshooks.NtCreateUserProcess()(
+          ProcessHandle, ThreadHandle, ProcessDesiredAccess, ThreadDesiredAccess,
+          ProcessObjectAttributes, ThreadObjectAttributes, ProcessFlags, ThreadFlags,
+          ProcessParameters, CreateInfo, AttributeList);
+
+    static volatile LONG loggedEntry = 0;
+    if(InterlockedCompareExchange(&loggedEntry, 1, 0) == 0)
+      RDCLOG("NtCreateUserProcess hook entered: pid=%u originalThreadFlags=0x%lx",
+             Process::GetCurrentPID(), ThreadFlags);
+
+    if(!RenderDoc::Inst().GetCaptureOptions().hookIntoChildren)
+      return syshooks.NtCreateUserProcess()(
+          ProcessHandle, ThreadHandle, ProcessDesiredAccess, ThreadDesiredAccess,
+          ProcessObjectAttributes, ThreadObjectAttributes, ProcessFlags, ThreadFlags,
+          ProcessParameters, CreateInfo, AttributeList);
+
+    // Guard the whole injection: InjectIntoProcess launches capaltbit helpers
+    // synchronously via CreateProcessW, which in turn enters this NT hook.
+    syshooks.CheckRecurse();
+
+    const ULONG originalThreadFlags = ThreadFlags;
+    ThreadFlags |= 0x1;    // THREAD_CREATE_FLAGS_CREATE_SUSPENDED
+
+    LONG ret = syshooks.NtCreateUserProcess()(
+        ProcessHandle, ThreadHandle, ProcessDesiredAccess, ThreadDesiredAccess,
+        ProcessObjectAttributes, ThreadObjectAttributes, ProcessFlags, ThreadFlags,
+        ProcessParameters, CreateInfo, AttributeList);
+
+    if(ret < 0 || !ProcessHandle || !*ProcessHandle)
+    {
+      syshooks.EndRecurse();
+      return ret;
+    }
+
+    bool resume = (originalThreadFlags & 0x1) == 0;
+    struct Scope
+    {
+      Scope() {}
+      ~Scope() { syshooks.EndRecurse(); }
+    } scope;
+
+    // obtain the child PID from its process handle
+    typedef ULONG(WINAPI * PFN_GET_PROCESS_ID)(HANDLE);
+    static PFN_GET_PROCESS_ID getProcessId = NULL;
+    if(!getProcessId)
+      getProcessId = (PFN_GET_PROCESS_ID)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                       "GetProcessId");
+
+    if(getProcessId)
+    {
+      uint32_t pid = (uint32_t)getProcessId(*ProcessHandle);
+      if(pid && ShouldInject((LPCWSTR)NULL, (LPCWSTR)NULL))
+      {
+        RDCDEBUG("Intercepting NtCreateUserProcess for pid %u", pid);
+        rdcpair<RDResult, uint32_t> res = Process::InjectIntoProcess(
+            pid, {}, RenderDoc::Inst().GetCaptureFileTemplate(),
+            RenderDoc::Inst().GetCaptureOptions(), false);
+        if(res.first == ResultCode::Succeeded)
+          RenderDoc::Inst().AddChildProcess(pid, res.second);
+      }
+    }
+
+    if(resume && ThreadHandle && *ThreadHandle)
+    {
+      typedef ULONG(WINAPI * PFN_RESUME_THREAD)(HANDLE);
+      static PFN_RESUME_THREAD resumeThread = NULL;
+      if(!resumeThread)
+        resumeThread = (PFN_RESUME_THREAD)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                        "ResumeThread");
+      if(resumeThread)
+        resumeThread(*ThreadHandle);
+    }
+
+    return ret;
+  }
+
 
   static BOOL WINAPI CreateProcessA_hook(
       __in_opt LPCSTR lpApplicationName, __inout_opt LPSTR lpCommandLine,
