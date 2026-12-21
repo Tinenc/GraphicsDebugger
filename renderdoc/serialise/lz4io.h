@@ -38,6 +38,7 @@ public:
 
 private:
   bool FlushPage0();
+  bool CompressAndWriteBlock(const void *src, uint64_t blockLen);
 
   byte *m_Page[2];
   byte *m_CompressBuffer;

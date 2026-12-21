@@ -659,6 +659,15 @@ bool D3D12ResourceManager::Prepare_InitialState(ID3D12DeviceChild *res)
 
         if(subSize == ~0ULL)
         {
+          D3D12_RESOURCE_DESC cleanDesc = desc;
+          cleanDesc.Alignment = 0;
+          cleanDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+          m_Device->GetCopyableFootprints(&cleanDesc, i, 1, bufDesc.Width, &layout, NULL, NULL,
+                                          &subSize);
+        }
+
+        if(subSize == ~0ULL)
+        {
           RDCERR("Failed to call GetCopyableFootprints on %s! skipping copy", ToStr(id).c_str());
           continue;
         }
@@ -903,15 +912,17 @@ uint64_t D3D12ResourceManager::GetSize_InitialState(ResourceId id, const D3D12In
   {
     ID3D12Resource *buf = (ID3D12Resource *)data.resource;
 
-    uint64_t ret = WriteSerialiser::GetChunkAlignment() + 64;
+    uint64_t ret = WriteSerialiser::GetChunkAlignment() + 128 +
+                   uint64_t(data.subresources.size()) * sizeof(uint32_t);
 
     return ret + uint64_t(buf ? buf->GetDesc().Width : 0);
   }
-  else if(data.resourceType == Resource_Resource)
+  else if(data.resourceType == Resource_Resource || data.resourceType == Resource_Heap)
   {
     ID3D12Resource *buf = (ID3D12Resource *)data.resource;
 
-    uint64_t ret = WriteSerialiser::GetChunkAlignment() + 64;
+    uint64_t ret = WriteSerialiser::GetChunkAlignment() + 128 +
+                   uint64_t(data.subresources.size()) * sizeof(uint32_t);
 
     if(data.tag == D3D12InitialContents::AccelerationStructure)
       return ret;
@@ -1229,7 +1240,7 @@ bool D3D12ResourceManager::Serialise_InitialState(SerialiserType &ser, ResourceI
 
       SERIALISE_ELEMENT_OPT(sparseTable);
 
-      if(sparseTable)
+      if(sparseTable && IsReplayingAndReading())
         sparseBinds = new SparseBinds(*sparseTable);
     }
 

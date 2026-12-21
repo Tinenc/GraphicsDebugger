@@ -25,12 +25,13 @@
 #include "lz4io.h"
 
 static const uint64_t lz4BlockSize = 1024 * 1024;
+static const int lz4FastAcceleration = 32;
 
 LZ4Compressor::LZ4Compressor(StreamWriter *write, Ownership own) : Compressor(write, own)
 {
   m_Page[0] = AllocAlignedBuffer(lz4BlockSize);
-  m_Page[1] = AllocAlignedBuffer(lz4BlockSize);
-  m_CompressBuffer = AllocAlignedBuffer(LZ4_COMPRESSBOUND(lz4BlockSize));
+  m_Page[1] = NULL;
+  m_CompressBuffer = AllocAlignedBuffer(sizeof(int32_t) + LZ4_COMPRESSBOUND(lz4BlockSize));
 
   m_PageOffset = 0;
 
@@ -54,59 +55,51 @@ bool LZ4Compressor::Write(const void *data, uint64_t numBytes)
   if(numBytes == 0)
     return true;
 
-  // The basic plan is:
-  // Write into page N incrementally until it is completely full. When full, flush it out to lz4 and
-  // swap pages.
-  // This keeps lz4 happy with 1 block of history each time it compresses.
-  // If we are writing some data the crosses the boundary between pages, we write the part that will
-  // fit on one page, flush & swap, write the rest into the next page.
-
   if(m_PageOffset + numBytes <= lz4BlockSize)
   {
-    // simplest path, no page wrapping/spanning at all
+    // simplest path, fits completely in staging page
     memcpy(m_Page[0] + m_PageOffset, data, (size_t)numBytes);
     m_PageOffset += numBytes;
 
     return true;
   }
-  else
+
+  const byte *src = (const byte *)data;
+
+  // If m_Page[0] already holds partial data, top it up to lz4BlockSize and flush first.
+  if(m_PageOffset > 0)
   {
-    // do partial copies that span pages and flush as necessary
-
-    const byte *src = (const byte *)data;
-
-    // copy whatever will fit on this page
+    uint64_t firstBytes = lz4BlockSize - m_PageOffset;
+    if(firstBytes > 0)
     {
-      uint64_t firstBytes = lz4BlockSize - m_PageOffset;
       memcpy(m_Page[0] + m_PageOffset, src, (size_t)firstBytes);
-
       m_PageOffset += firstBytes;
       numBytes -= firstBytes;
       src += firstBytes;
     }
 
-    bool success = true;
-
-    while(success && numBytes > 0)
-    {
-      // flush and swap pages
-      success &= FlushPage0();
-
-      if(!success)
-        return success;
-
-      // how many bytes can we copy in this page?
-      uint64_t partialBytes = RDCMIN(lz4BlockSize, numBytes);
-      memcpy(m_Page[0], src, (size_t)partialBytes);
-
-      // advance the source pointer, dest offset, and remove the bytes we read
-      m_PageOffset += partialBytes;
-      numBytes -= partialBytes;
-      src += partialBytes;
-    }
-
-    return success;
+    if(!FlushPage0())
+      return false;
   }
+
+  // Zero-copy fast path: compress full 1 MB blocks directly from src without an extra 1 MB memcpy.
+  // Keep strictly '>' so 1..lz4BlockSize trailing bytes remain in m_Page[0] for Finish().
+  while(numBytes > lz4BlockSize)
+  {
+    if(!CompressAndWriteBlock(src, lz4BlockSize))
+      return false;
+
+    src += lz4BlockSize;
+    numBytes -= lz4BlockSize;
+  }
+
+  if(numBytes > 0)
+  {
+    memcpy(m_Page[0], src, (size_t)numBytes);
+    m_PageOffset = numBytes;
+  }
+
+  return true;
 }
 
 bool LZ4Compressor::Finish()
@@ -118,16 +111,17 @@ bool LZ4Compressor::Finish()
   return FlushPage0();
 }
 
-bool LZ4Compressor::FlushPage0()
+bool LZ4Compressor::CompressAndWriteBlock(const void *src, uint64_t blockLen)
 {
   // if we encountered a stream error this will be NULL
   if(!m_CompressBuffer)
     return false;
 
-  // m_PageOffset is the amount written, usually equal to lz4BlockSize except the last block.
-  int32_t compSize =
-      LZ4_compress_fast_continue(m_LZ4Comp, (const char *)m_Page[0], (char *)m_CompressBuffer,
-                                 (int)m_PageOffset, (int)LZ4_COMPRESSBOUND(lz4BlockSize), 20);
+  // Independent 1 MB blocks via LZ4_compress_fast_extState avoid usingExtDict overhead and
+  // intermediate page copies while remaining 100% binary-compatible with LZ4_decompress_safe_continue.
+  int32_t compSize = LZ4_compress_fast_extState(
+      m_LZ4Comp, (const char *)src, (char *)(m_CompressBuffer + sizeof(int32_t)), (int)blockLen,
+      (int)LZ4_COMPRESSBOUND(lz4BlockSize), lz4FastAcceleration);
 
   if(compSize < 0)
   {
@@ -139,22 +133,25 @@ bool LZ4Compressor::FlushPage0()
     return false;
   }
 
-  bool success = true;
+  // Coalesce [int32_t compSize | compressedPayload] into a single contiguous write.
+  memcpy(m_CompressBuffer, &compSize, sizeof(compSize));
 
-  success &= m_Write->Write(compSize);
-  if(!success)
-    m_Error = m_Write->GetError();
-  success &= m_Write->Write(m_CompressBuffer, compSize);
+  bool success = m_Write->Write(m_CompressBuffer, sizeof(compSize) + (uint64_t)compSize);
   if(!success)
     m_Error = m_Write->GetError();
 
-  // swap pages
-  std::swap(m_Page[0], m_Page[1]);
+  return success;
+}
+
+bool LZ4Compressor::FlushPage0()
+{
+  if(!CompressAndWriteBlock(m_Page[0], m_PageOffset))
+    return false;
 
   // start writing to the start of the page again
   m_PageOffset = 0;
 
-  return success;
+  return true;
 }
 
 LZ4Decompressor::LZ4Decompressor(StreamReader *read, Ownership own) : Decompressor(read, own)

@@ -314,6 +314,7 @@ private:
   FileWriter(FILE *file, Ownership own) : m_File(file), m_Ownership(own) {}
   RDResult WriteThreaded(const void *data, uint64_t length);
   RDResult WriteUnthreaded(const void *data, uint64_t length);
+  RDResult FlushUnthreadedStaging();
   void ThreadEntry();
 
   FILE *m_File;
@@ -324,6 +325,10 @@ private:
 
   static const uint64_t BlockSize = 4 * 1024 * 1024;
   static const uint64_t NumBlocks = 8;
+  static const uint64_t UnthreadedStagingSize = 8 * 1024 * 1024;
+
+  byte *m_StagingBuf = NULL;
+  uint64_t m_StagingOffset = 0;
 
   // <base_pointer, byte_offset/size>
   using Block = rdcpair<byte *, uint64_t>;

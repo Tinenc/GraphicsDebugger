@@ -99,6 +99,14 @@
       <AdditionalLibraryDirectories Condition="'$(Configuration)|$(Platform)'=='Development|Win32'">$(SolutionDir)renderdoc\3rdparty\Detours\lib.X86</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
+  <!-- Match driver projects: optimize core & serialization hot paths in Development while retaining full PDBs and diagnostics. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Development' and '$(ReplayOptimizeDevelopment)'=='true'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
       <Optimization>MaxSpeed</Optimization>

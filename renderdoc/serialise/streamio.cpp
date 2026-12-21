@@ -499,6 +499,8 @@ FileWriter *FileWriter::MakeDefault(FILE *file, Ownership own)
     return NULL;
   FileWriter *ret = new FileWriter(file, own);
   ret->m_ThreadRunning = 0;
+  ret->m_StagingBuf = AllocAlignedBuffer(UnthreadedStagingSize);
+  ret->m_StagingOffset = 0;
   return ret;
 }
 
@@ -516,8 +518,74 @@ RDResult FileWriter::Write(const void *data, uint64_t length)
   return WriteThreaded(data, length);
 }
 
+RDResult FileWriter::FlushUnthreadedStaging()
+{
+  RDResult result;
+  if(m_StagingBuf && m_StagingOffset > 0)
+  {
+    uint64_t toWrite = m_StagingOffset;
+    m_StagingOffset = 0;
+    uint64_t written = (uint64_t)FileIO::fwrite(m_StagingBuf, 1, (size_t)toWrite, m_File);
+    if(written != toWrite)
+    {
+      SET_ERROR_RESULT(result, ResultCode::FileIOFailed, "Writing to file failed: %s",
+                       FileIO::ErrorString().c_str());
+    }
+  }
+  return result;
+}
+
 RDResult FileWriter::WriteUnthreaded(const void *data, uint64_t length)
 {
+  if(length == 0)
+    return ResultCode::Succeeded;
+
+  // Coalesce small/medium unthreaded writes into aligned 8 MB sequential NVMe writes.
+  if(m_StagingBuf && m_ThreadRunning == 0)
+  {
+    if(length <= UnthreadedStagingSize - m_StagingOffset)
+    {
+      memcpy(m_StagingBuf + m_StagingOffset, data, (size_t)length);
+      m_StagingOffset += length;
+      if(m_StagingOffset == UnthreadedStagingSize)
+        return FlushUnthreadedStaging();
+      return ResultCode::Succeeded;
+    }
+
+    const byte *src = (const byte *)data;
+    if(m_StagingOffset > 0)
+    {
+      uint64_t fill = UnthreadedStagingSize - m_StagingOffset;
+      memcpy(m_StagingBuf + m_StagingOffset, src, (size_t)fill);
+      m_StagingOffset = UnthreadedStagingSize;
+      src += fill;
+      length -= fill;
+
+      RDResult flushRes = FlushUnthreadedStaging();
+      if(flushRes != ResultCode::Succeeded)
+        return flushRes;
+    }
+
+    if(length >= UnthreadedStagingSize)
+    {
+      RDResult result;
+      uint64_t written = (uint64_t)FileIO::fwrite(src, 1, (size_t)length, m_File);
+      if(written != length)
+      {
+        SET_ERROR_RESULT(result, ResultCode::FileIOFailed, "Writing to file failed: %s",
+                         FileIO::ErrorString().c_str());
+      }
+      return result;
+    }
+
+    if(length > 0)
+    {
+      memcpy(m_StagingBuf, src, (size_t)length);
+      m_StagingOffset = length;
+    }
+    return ResultCode::Succeeded;
+  }
+
   // this may be called directly in Write, or deferred on the thread. It is unsynchronised and
   // internal
   RDResult result;
@@ -696,6 +764,15 @@ RDResult FileWriter::Flush()
 
   RDResult ret;
 
+  if(m_StagingBuf && m_StagingOffset > 0)
+  {
+    RDResult stageRes = FlushUnthreadedStaging();
+    m_Lock.Lock();
+    if(stageRes != ResultCode::Succeeded && m_Error == ResultCode::Succeeded)
+      m_Error = stageRes;
+    m_Lock.Unlock();
+  }
+
   // flush the underlying file
   bool success = FileIO::fflush(m_File);
   m_Lock.Lock();
@@ -712,11 +789,10 @@ RDResult FileWriter::Flush()
 
 FileWriter::~FileWriter()
 {
+  Flush();
+
   if(m_Thread)
   {
-    // ensure we've written everything
-    Flush();
-
     // ask the thread to stop
     Atomic::Inc32(&m_ThreadKill);
 
@@ -726,6 +802,13 @@ FileWriter::~FileWriter()
 
     for(size_t i = 0; i < NumBlocks; i++)
       FreeAlignedBuffer(m_AllocBlocks[i].first);
+  }
+
+  if(m_StagingBuf)
+  {
+    FreeAlignedBuffer(m_StagingBuf);
+    m_StagingBuf = NULL;
+    m_StagingOffset = 0;
   }
 
   if(m_Ownership == Ownership::Stream)

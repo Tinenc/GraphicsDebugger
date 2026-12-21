@@ -32,6 +32,11 @@
 	<PlatformToolset Condition="'$(VisualStudioVersion)' == '18.0'">v145</PlatformToolset>
 	<!-- future VS version? -->
 	<PlatformToolset Condition="'$(PlatformToolset)' == ''">v145</PlatformToolset>
+
+	<!-- Default ReplayOptimizeDevelopment to true so Visual Studio IDE and MSBuild Development builds
+	     retain full PDBs/diagnostics while compiling capture & serialization hot paths at /O2 speed
+	     (preventing >10s Watchdog timeouts during EndFrameCapture). Pass /p:ReplayOptimizeDevelopment=false to disable. -->
+	<ReplayOptimizeDevelopment Condition="'$(ReplayOptimizeDevelopment)' == ''">true</ReplayOptimizeDevelopment>
 </PropertyGroup>
 
 </Project>
