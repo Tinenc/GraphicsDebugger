@@ -1509,6 +1509,7 @@ uint32_t TextureViewer::ActiveRenderTargetHistoryEvent() const
 void TextureViewer::CloseAIAnnotation()
 {
   ++m_AIAnnotationSerial;
+  m_AIAnnotationConversation.clear();
   m_AIAnnotationStack->setCurrentIndex(0);
   if(m_AIAnnotation)
   {
@@ -1516,6 +1517,20 @@ void TextureViewer::CloseAIAnnotation()
     m_AIAnnotation->deleteLater();
     m_AIAnnotation.clear();
   }
+}
+
+bool TextureViewer::CommitAIAnnotation(const QString &conversationId)
+{
+  if(!m_AIAnnotation || m_AIAnnotationConversation != conversationId)
+    return true;
+
+  return m_AIAnnotation->CommitMarks();
+}
+
+void TextureViewer::DiscardAIAnnotation(const QString &conversationId)
+{
+  if(m_AIAnnotationConversation == conversationId)
+    CloseAIAnnotation();
 }
 
 bool TextureViewer::MatchesAIAnnotation(const QJsonObject &context) const
@@ -1548,6 +1563,7 @@ bool TextureViewer::MatchesAIAnnotation(const QJsonObject &context) const
 
 void TextureViewer::EditAIAnnotation(
     const QImage &original, const QString &title, const QJsonObject &context,
+    const QString &conversationId,
     std::function<bool(const QImage &, const QImage &, const QJsonObject &)> accept)
 {
   // An in-progress editor owns its unsaved strokes. Bring it forward instead of replacing it.
@@ -1572,6 +1588,7 @@ void TextureViewer::EditAIAnnotation(
         QSizeF(request.texture.width, request.texture.height) * (request.display.scale / dpr));
   }
   QPointer<TextureViewer> self(this);
+  m_AIAnnotationConversation = conversationId;
   m_AIAnnotation = new AITextureAnnotation(
       original, title, context, accept,
       [self]() {
@@ -1586,7 +1603,7 @@ void TextureViewer::EditAIAnnotation(
 }
 
 void TextureViewer::BeginAIAnnotation(
-    const QJsonObject &captureBinding,
+    const QJsonObject &captureBinding, const QString &conversationId,
     std::function<bool(const QImage &, const QImage &, const QJsonObject &)> accept,
     std::function<void(const QString &)> error)
 {
@@ -1616,6 +1633,7 @@ void TextureViewer::BeginAIAnnotation(
     error(tr("The render target image could not be read for annotation."));
     return;
   }
+  m_AIAnnotationConversation = conversationId;
   QJsonObject context =
       ReplayLabAIResourceContext(m_Ctx, request.display.resourceId, "texture-viewer");
   QJsonObject capture = captureBinding;
@@ -1655,8 +1673,8 @@ void TextureViewer::BeginAIAnnotation(
                             .arg(request.display.subresource.mip)
                             .arg(request.display.subresource.slice);
   QPointer<TextureViewer> self(this);
-  m_Ctx.Replay().AsyncInvoke([self, serial, request, eventId, imageSize, context, title, accept,
-                              error](IReplayController *r) {
+  m_Ctx.Replay().AsyncInvoke([self, serial, request, eventId, imageSize, context, title,
+                             conversationId, accept, error](IReplayController *r) {
     QImage image;
     QString diagnostic;
     if(!self || !self->IsCurrentViewRequest(request) || r->GetCurrentEventID() != request.eventId)
@@ -1684,17 +1702,19 @@ void TextureViewer::BeginAIAnnotation(
       if(image.isNull())
         diagnostic = tr("The render target image could not be read for annotation.");
     }
-    GUIInvoke::call(qApp, [self, serial, request, image, context, title, accept, error, diagnostic]() {
+    GUIInvoke::call(qApp, [self, serial, request, image, context, title, conversationId, accept, error,
+                          diagnostic]() {
       if(!self || self->m_AIAnnotationSerial != serial)
         return;
       if(!diagnostic.isEmpty() || !self->IsCurrentViewRequest(request))
       {
+        self->m_AIAnnotationConversation.clear();
         error(diagnostic.isEmpty()
                   ? tr("The texture changed while preparing the annotation. Click the brush again.")
                   : diagnostic);
         return;
       }
-      self->EditAIAnnotation(image, title, context, accept);
+      self->EditAIAnnotation(image, title, context, conversationId, accept);
     });
   });
 }

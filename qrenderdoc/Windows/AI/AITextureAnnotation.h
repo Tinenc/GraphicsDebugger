@@ -42,6 +42,8 @@ public:
   using Accept = std::function<bool(const QImage &, const QImage &, const QJsonObject &)>;
   AITextureAnnotation(const QImage &image, const QString &title, const QJsonObject &context,
                       Accept accept, std::function<void()> close, QWidget *parent = NULL);
+  // A rejected draft stays open for retry. Submitting cleared saved marks removes their pair.
+  bool CommitMarks();
   // Preserve the live texture's apparent size and position, in global logical pixels.
   void SetImageViewRect(const QRectF &globalImageRect);
 
@@ -53,4 +55,7 @@ private:
   QGridLayout *m_Header = NULL;
   QWidget *m_Toolbar = NULL;
   QLabel *m_Hint = NULL;
+  QJsonObject m_Context;
+  Accept m_Accept;
+  std::function<void()> m_Close;
 };

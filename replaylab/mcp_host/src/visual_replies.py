@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 from PIL import Image, ImageChops, ImageStat
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .code_excerpts import validate_fragment
+
 MAX_ASSET_BYTES = 8 * 1024 * 1024
 MAX_MANIFEST_BYTES = 256 * 1024
 _HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -431,6 +433,26 @@ def publish(title: str, cards: list[dict], context: dict, *, capture_image: Call
             if metadata.get('resourceId'):
                 result['resourceId'] = str(metadata['resourceId'])
             return result
+    implementation_workspaces = []
+
+    def saved_code(block):
+        if read_code is None:
+            raise ValueError('Saved Shader source reader unavailable')
+        code = read_code(block)
+        validate_fragment(code['text'])
+        workspace = code.get('workspacePath')
+        # The Host reader has already checked the finalized source and hash. A
+        # mapped example stays available in the viewer as an explanation only.
+        if (workspace and not block.exampleCode and code.get('example') is False
+                and code.get('structurallyChecked') is True
+                and code.get('sha256') == block.expectedSourceSha256
+                and Path(workspace).resolve() == Path(block.workspacePath).expanduser().resolve()
+                and any(line > 0 and exact for line, exact in zip(
+                    code.get('lineNumbers', ()), code.get('exactSourceLines', ())))
+                and re.sub(r'/\*.*?\*/|//[^\r\n]*', '', code['text'], flags=re.DOTALL).strip(' \t\r\n{};')):
+            implementation_workspaces.append(Path(workspace).resolve())
+        return code
+
     built=[]
     for spec in specs:
         card=spec.model_dump(exclude={'image','secondImage','detailImage','secondDetailImage','meshFile','material','workspacePath','sourceFile',
@@ -450,10 +472,7 @@ def publish(title: str, cards: list[dict], context: dict, *, capture_image: Call
                     saved['secondImage'] = image(node.secondImage, diagram=True)
                 saved['codeBlocks']=[]
                 for block in node.codeBlocks:
-                    if read_code is None:raise ValueError('Saved Shader source reader unavailable')
-                    code=read_code(block)
-                    from .code_excerpts import validate_fragment
-                    validate_fragment(code['text'])
+                    code = saved_code(block)
                     if block.notes:
                         visible_lines = set(code.get('lineNumbers', ()))
                         noted_lines = {note.sourceLine for note in block.notes}
@@ -463,10 +482,7 @@ def publish(title: str, cards: list[dict], context: dict, *, capture_image: Call
                     saved['codeBlocks'].append(dict(code,title=block.title))
                 card['nodes'].append(saved)
         if spec.type=='code':
-            if read_code is None:raise ValueError('Saved Shader source reader unavailable')
-            card['code']=read_code(spec)
-            from .code_excerpts import validate_fragment
-            validate_fragment(card['code']['text'])
+            card['code'] = saved_code(spec)
         if spec.experimentReceipt:
             from .effect_experiments import verified_comparison
             card['experiment']=verified_comparison(authorize_file(spec.experimentReceipt),capture,
@@ -538,9 +554,7 @@ def publish(title: str, cards: list[dict], context: dict, *, capture_image: Call
                 linked_draws.add(int(url.path[1:]))
     layer_events = effect_sources | (linked_draws - effect_outputs)
     displayed_events = {node['eventId'] for node in nodes if node.get('image') or node.get('secondImage')}
-    code_blocks = [card['code'] for card in built if 'code' in card]
-    code_blocks.extend(block for node in nodes for block in node['codeBlocks'])
-    covered = {Path(block['workspacePath']).resolve() for block in code_blocks if block.get('workspacePath')}
+    covered = set(implementation_workspaces)
     missing = {}
     for card in built:
         experiment = card.get('experiment') or {}
@@ -610,8 +624,9 @@ def publish(title: str, cards: list[dict], context: dict, *, capture_image: Call
     digest=hashlib.sha256(data).hexdigest();_write(root/(digest+'.json'),data)
     return {'schema':'bread-ai-visual-receipt/v1','id':digest,'path':str(root/(digest+'.json')),
             'cardCount':len(built),'applied':False,'presentation':{'shaderCodeGaps':list(missing.values()),
+                'shaderImplementationCodeCount':len(implementation_workspaces),
                 **({'markedEffect': marked_effect} if marked_effect else {}), 'cards':[
-                dict(type=c['type'],title=c['title'],nodes=[dict(id=n['id'],title=n['text'],
+                dict(type=c['type'],title=c['title'],edgeCount=len(c.get('edges', [])),nodes=[dict(id=n['id'],title=n['text'],
                     imageCount=int(bool(n.get('image')))+int(bool(n.get('secondImage'))),
                     codeBlockCount=len(n.get('codeBlocks',[])),hasDetails=bool(n.get('details')))
                     for n in c.get('nodes',[])])for c in built]}}

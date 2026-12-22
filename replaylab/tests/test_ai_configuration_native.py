@@ -4,13 +4,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import uuid
 
 import pytest
 
+from native_qt import build_native_qt
 from replaylab_agent.catalog import PRESETS
 from replaylab_agent.conversation import SUPPORTED_CONVERSATION_SCHEMAS
 from replaylab_agent.profiles import Profile, ProfileStore
@@ -20,36 +20,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture(scope="module")
 def native_executable(tmp_path_factory):
-    if sys.platform != "win32":
-        pytest.skip("Windows native configuration build")
-    directory = tmp_path_factory.mktemp("bread-native-settings")
-    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    installation = subprocess.check_output([str(vswhere), "-latest", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], text=True).strip()
-    if not installation:
-        pytest.skip("Visual Studio C++ toolchain is unavailable")
-    devcmd = Path(installation) / "Common7/Tools/VsDevCmd.bat"
-    script = directory / "compiler-env.cmd"
-    script.write_text(f'@echo off\ncall "{devcmd}" -no_logo -arch=x64 >nul\nif errorlevel 1 exit /b 1\nset\n', encoding="utf-8")
-    values = subprocess.check_output(["cmd", "/d", "/u", "/c", str(script)], encoding="utf-16-le")
-    environment = {key.upper(): value for key, value in os.environ.items()}
-    environment.update({key.upper(): value for key, value in (line.split("=", 1) for line in values.splitlines() if "=" in line and not line.startswith("="))})
-    environment["VSLANG"] = "1033"
-    qt = ROOT / "qrenderdoc/3rdparty/qt"
-    executable = directory / "native-settings.exe"
-    args = [shutil.which("cl.exe", path=environment["PATH"]), "/nologo", "/EHsc", "/std:c++14", "/MD", "/utf-8", "/Zi",
-            "/DQT_NO_CAST_FROM_ASCII", "/DQT_NO_CAST_TO_ASCII", "/DNOMINMAX",
-            "/I" + str(ROOT / "qrenderdoc"), "/I" + str(qt / "include"),
-            "/I" + str(qt / "include/QtCore"), "/I" + str(qt / "include/QtNetwork"),
-            str(ROOT / "qrenderdoc/Windows/AI/AIConfiguration.cpp"),
-            str(ROOT / "replaylab/tests/fixtures/ai_configuration_native.cpp"),
-            "/Fe:" + str(executable), "/link", "/LIBPATH:" + str(qt / "x64/lib"),
-            "Qt5Core.lib", "Qt5Network.lib", "advapi32.lib"]
-    if os.environ.get("BREAD_SETTINGS_ASAN") == "1":
-        args.insert(1, "/fsanitize=address")
-    compiled = subprocess.run(args, env=environment, cwd=directory, encoding="utf-8", errors="replace", capture_output=True)
-    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-    environment["PATH"] = str(qt / "x64/bin") + os.pathsep + environment["PATH"]
-    return executable, environment
+    return build_native_qt(
+        tmp_path_factory, "bread-native-settings",
+        "qrenderdoc/Windows/AI/AIConfiguration.cpp",
+        "replaylab/tests/fixtures/ai_configuration_native.cpp",
+        asan=os.environ.get("BREAD_SETTINGS_ASAN") == "1",
+    )
 
 
 @pytest.fixture
@@ -82,6 +58,7 @@ def test_embedded_catalog_and_input_schemas_match_backend(native):
         assert row["command"] == list(preset.command)
         assert row["authenticationUi"] == preset.authentication_ui
         assert row["supportsModelDiscovery"] == preset.supports_model_discovery
+        assert row.get("supportsMaxOutputTokens", False) == preset.supports_max_output_tokens
     assert add(native)["exitCode"] == 0
     row = json.loads(native("profile", "list", "--json")["output"])[0]
     assert row["runInputSchemas"] == list(SUPPORTED_CONVERSATION_SCHEMAS)
@@ -99,6 +76,79 @@ def test_offline_add_edit_and_default_are_readable_by_the_backend(native):
     assert store.profiles["test-local"].models == ["model-b"]
 
 
+def test_image_input_round_trips_as_a_boolean_and_auto_restores_model_defaults(native):
+    models = ("--allowed-model", "deepseek-flash", "--default-model", "deepseek-flash")
+    efforts = {"deepseek-flash": ["high"]}
+    result = native("profile", "add", "flash", "--preset", "deepseek", *models, "--option", "image_input=", "--json")
+    assert result["exitCode"] == 0, result
+    store = ProfileStore(native.path).load()
+    assert store.profiles["flash"].options == {}
+    store.profiles["flash"].options["temperature"] = 0.5
+    store.save()
+    result = native(
+        "profile", "update", "flash", *models,
+        "--model-reasoning-efforts-json", json.dumps(efforts), "--json",
+    )
+    assert result["exitCode"] == 0, result
+    for value, expected in (("true", {"image_input": True}), ("false", {"image_input": False}), ("", {})):
+        result = native(
+            "profile", "update", "flash", *models, "--option", f"image_input={value}", "--json",
+        )
+        assert result["exitCode"] == 0, result
+        profile = ProfileStore(native.path).load().profiles["flash"]
+        assert profile.options == {"temperature": 0.5, **expected}
+        assert json.loads(result["output"])["options"] == profile.options
+        assert json.loads(result["output"])["modelReasoningEfforts"] == efforts
+
+
+@pytest.mark.parametrize(("preset", "option"), [
+    ("deepseek", "image_input=auto"), ("deepseek", "image_input"), ("codex", "image_input=true"),
+])
+def test_image_input_rejects_invalid_options_and_subscription_profiles(native, preset, option):
+    result = add(native, "invalid", preset, "model-a", "--option", option)
+    assert result["exitCode"] != 0, result
+    assert "image_input" in result["diagnostic"]
+    assert not native.path.exists()
+
+
+def test_maximum_output_tokens_can_be_set_and_cleared_without_losing_model_efforts(native):
+    models = ("--allowed-model", "gpt-5.4", "--default-model", "gpt-5.4")
+    efforts = {"gpt-5.4": ["high"]}
+    result = native(
+        "profile", "add", "limited", "--preset", "openai", *models,
+        "--model-reasoning-efforts-json", json.dumps(efforts), "--json",
+    )
+    assert result["exitCode"] == 0, result
+    assert "max_output_tokens" not in ProfileStore(native.path).load().profiles["limited"].options
+
+    for value, expected in (("2048", {"max_output_tokens": 2048}), ("", {})):
+        result = native(
+            "profile", "update", "limited", *models, "--option", f"max_output_tokens={value}", "--json",
+        )
+        assert result["exitCode"] == 0, result
+        profile = ProfileStore(native.path).load().profiles["limited"]
+        assert profile.options == expected
+        assert json.loads(result["output"])["modelReasoningEfforts"] == efforts
+
+
+@pytest.mark.parametrize(
+    ("preset", "options"),
+    [
+        ("ollama", ("--option", "max_output_tokens=2048")),
+        ("antigravity-acp", ("--option", "max_output_tokens=2048")),
+        ("openai", ("--base-url", "https://custom.invalid/v1", "--option", "max_output_tokens=2048")),
+        ("openai", ("--option", "max_output_tokens=0")),
+        ("openai", ("--option", "max_output_tokens=2048.5")),
+        ("openai", ("--option", "max_output_tokens=1000001")),
+    ],
+)
+def test_maximum_output_tokens_rejects_unsupported_connections_and_invalid_values(native, preset, options):
+    result = add(native, "limited", preset, "model-a", *options)
+    assert result["exitCode"] != 0, result
+    assert "max_output_tokens" in result["diagnostic"]
+    assert not native.path.exists()
+
+
 def test_legacy_profile_and_unrelated_metadata_survive_edit(native):
     native.path.parent.mkdir(parents=True)
     profile = {"id": "old", "preset": "ollama", "model": "legacy", "options": {"temperature": 0.25}}
@@ -106,6 +156,7 @@ def test_legacy_profile_and_unrelated_metadata_survive_edit(native):
     rows = json.loads(native("profile", "list", "--json")["output"])
     assert rows[0]["models"] == ["legacy"]
     assert rows[0]["defaultModel"] == "legacy"
+    assert rows[0]["modelReasoningEfforts"] == {}
     assert add(native, "other")["exitCode"] == 0
     payload = json.loads(native.path.read_text())
     assert payload["profiles"][0] == profile
@@ -114,6 +165,68 @@ def test_legacy_profile_and_unrelated_metadata_survive_edit(native):
     restored = ProfileStore(native.path).load().profiles["old"]
     assert restored.model == "legacy"
     assert restored.options == {"temperature": 0.25}
+
+
+
+def test_prefetched_model_efforts_round_trip_and_invalidate(native):
+    enabled = (
+        "--allowed-model", "gpt-5.4",
+        "--allowed-model", "gpt-4.1",
+        "--default-model", "gpt-5.4",
+    )
+    cache = {"gpt-5.4": ["low", "high"], "gpt-4.1": []}
+    discovered = {
+        **cache,
+        "gpt-5.4": ["low", "high", "low"],
+        "gpt-5.4-mini": ["medium"],
+    }
+    result = native(
+        "profile", "add", "fetched", "--preset", "openai", *enabled,
+        "--model-reasoning-efforts-json", json.dumps(discovered), "--json",
+    )
+    assert result["exitCode"] == 0, result
+    assert json.loads(result["output"])["modelReasoningEfforts"] == cache
+    payload = json.loads(native.path.read_text())
+    entry = payload["modelReasoningEffortsByProfile"]["fetched"]
+    assert entry["binding"]
+    assert entry["efforts"] == cache
+    assert "model_reasoning_efforts" not in payload["profiles"][0]
+    assert ProfileStore(native.path).load().profiles["fetched"].models == ["gpt-5.4", "gpt-4.1"]
+    rows = json.loads(native("profile", "list", "--json")["output"])
+    assert rows[0]["modelReasoningEfforts"] == cache
+
+    result = native("profile", "update", "fetched", "--title", "Renamed", *enabled, "--json")
+    assert result["exitCode"] == 0, result
+    assert json.loads(result["output"])["modelReasoningEfforts"] == cache
+
+    result = native(
+        "profile", "models", "fetched",
+        "--allowed-model", "gpt-4.1", "--default-model", "gpt-4.1", "--json",
+    )
+    assert result["exitCode"] == 0, result
+    assert json.loads(result["output"])["modelReasoningEfforts"] == {"gpt-4.1": []}
+
+    result = native(
+        "profile", "update", "fetched", "--base-url", "https://other.example/v1", *enabled, "--json",
+    )
+    assert result["exitCode"] == 0, result
+    rows = json.loads(native("profile", "list", "--json")["output"])
+    assert rows[0]["modelReasoningEfforts"] == {}
+    assert "modelReasoningEffortsByProfile" not in json.loads(native.path.read_text())
+
+
+def test_agent_default_effort_hints_allow_opaque_values(native):
+    cache = {"": ["-high", "extra high"]}
+    result = native(
+        "profile", "add", "agent-default", "--preset", "antigravity-acp",
+        "--model-reasoning-efforts-json", json.dumps(cache), "--json",
+    )
+    assert result["exitCode"] == 0, result
+    assert json.loads(result["output"])["modelReasoningEfforts"] == cache
+    profile = ProfileStore(native.path).load().profiles["agent-default"]
+    assert profile.models == []
+    rows = json.loads(native("profile", "list", "--json")["output"])
+    assert rows[0]["modelReasoningEfforts"] == cache
 
 
 def test_backend_and_gui_writers_merge_unrelated_connections(native):

@@ -9,12 +9,12 @@ a recipe is just a list of strings until something runs it.
 So this reads the CLI out of uex's own ``Program.cs`` (the vendored source in the
 bundle) and checks each recipe against it: global options before the subcommand,
 declared options after it, and no more positional arguments than the subcommand
-takes. It skips when the source is not there, which is every checkout that has
-not run Fetch-Unpackers yet.
+takes. Use the locked local build input when no vendored checkout is present.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -24,6 +24,11 @@ from replaylab_agent import agent_asset_readers, builtin_unpackers
 
 _PROGRAM = (Path(__file__).resolve().parents[1] / "third_party" / "unpackers" / "_src" /
             "uex" / "src" / "Uex" / "Program.cs")
+_INPUTS = Path(__file__).resolve().parents[1] / "output/build-inputs/paths.json"
+if not _PROGRAM.is_file() and _INPUTS.is_file():
+    _source = json.loads(_INPUTS.read_text(encoding="utf-8")).get("uex-source")
+    if _source:
+        _PROGRAM = Path(_source) / "src/Uex/Program.cs"
 
 
 def _cli() -> tuple[set[str], dict[str, dict[str, list[str]]]]:

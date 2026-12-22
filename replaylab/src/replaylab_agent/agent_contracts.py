@@ -55,6 +55,7 @@ class RunRequest:
     intent: dict[str, Any] | None = None
     skill_name: str = ""
     mcp_executable: Path | None = None
+    reasoning_effort: str = ""
 
 
 @dataclass(slots=True)

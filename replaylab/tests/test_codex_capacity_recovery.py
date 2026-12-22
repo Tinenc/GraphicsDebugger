@@ -38,7 +38,7 @@ async def test_capacity_recovers_same_model_thread_without_resubmitting_work(tmp
     timeline = []
     result = await connector.run(
         "original request sentinel", model="user-selected-model", skill_name="fixture",
-        skill_path=skill, on_timeline=timeline.append,
+        skill_path=skill, on_timeline=timeline.append, reasoning_effort="xhigh",
     )
     turns = requests(trace, "turn/start")
     assert result.text == "continued existing work"
@@ -48,6 +48,7 @@ async def test_capacity_recovers_same_model_thread_without_resubmitting_work(tmp
     assert len(requests(trace, "account/read")) == 1
     assert not requests(trace, "account/login/start")
     assert all(turn["model"] == "user-selected-model" for turn in turns)
+    assert all(turn["effort"] == "xhigh" for turn in turns)
     assert all(turn["threadId"] == result.thread_id == "thread-test" for turn in turns)
     assert turns[0]["permissions"] == turns[1]["permissions"]
     assert turns[0]["runtimeWorkspaceRoots"] == turns[1]["runtimeWorkspaceRoots"] == [str(tmp_path)]
@@ -73,6 +74,7 @@ async def test_capacity_retry_exhaustion_remains_failed_and_classified(tmp_path,
     assert raised.value.error_code == "provider-capacity"
     assert raised.value.retryable is True  # A later user retry may succeed; this run is finished.
     assert len(requests(trace, "turn/start")) == 3
+    assert all("effort" not in turn for turn in requests(trace, "turn/start"))
     assert len(requests(trace, "thread/start")) == 1
     assert connector._transport.process is None
 

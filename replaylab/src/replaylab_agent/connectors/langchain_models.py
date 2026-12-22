@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import importlib
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from ..errors import ConfigurationError, ConnectorError
 from ..profiles import Profile, azure_endpoint_uses_v1
+from ..reasoning_effort import claude_uses_adaptive_thinking, native_reasoning_efforts
 
 _INSTALL_HINT = 'pip install "replaylab-agenthost"'
 _LOCAL_API_KEY_PLACEHOLDER = "replaylab-local-no-key"
@@ -28,6 +30,21 @@ def _string_option(profile: Profile, name: str, default: str) -> str:
             f"profile '{profile.id}' options.{name} must be a string"
         )
     return value.strip()
+
+
+def openai_api_surface(profile: Profile) -> str:
+    """Select the same API for the model, attachments and tool-result encoding."""
+
+    default = "responses" if profile.provider.protocol == "openai-responses" else "chat"
+    entered_path = urlsplit(profile.base_url or "").path.rstrip("/").lower()
+    if entered_path.endswith("/chat/completions"):
+        default = "chat"
+    elif entered_path.endswith("/responses"):
+        default = "responses"
+    surface = _string_option(profile, "api", default).lower()
+    if surface not in {"chat", "responses"}:
+        raise ConfigurationError(f"profile '{profile.id}' options.api must be 'chat' or 'responses'")
+    return surface
 
 
 def _require_endpoint(profile: Profile) -> str:
@@ -60,13 +77,11 @@ def _common_kwargs(profile: Profile, max_retries: int | None = None, *, openai_s
         if "timeout_seconds" in profile.options:
             kwargs["stream_chunk_timeout"] = kwargs["timeout"]
         else:
-            from httpx import Timeout
-
             # SSE keepalives can keep the socket active during long reasoning.
-            # Bound both parsed-content silence and a fully silent transport.
+            # Keep ``timeout`` numeric: OpenAI/LangChain perform arithmetic on it.
+            # The separate stream-chunk timeout bounds parsed-content silence.
             kwargs["stream_chunk_timeout"] = DEFAULT_OPENAI_STREAM_IDLE_SECONDS
-            kwargs["timeout"] = Timeout(DEFAULT_REQUEST_TIMEOUT_SECONDS,
-                                        read=DEFAULT_OPENAI_STREAM_IDLE_SECONDS)
+            kwargs["timeout"] = DEFAULT_REQUEST_TIMEOUT_SECONDS
     if "temperature" in profile.options:
         kwargs["temperature"] = float(profile.options["temperature"])
     return kwargs
@@ -83,15 +98,35 @@ def _thinking_budget(profile: Profile) -> int:
     return int(thinking_budget(profile))
 
 
+def _normalize_process_proxy_env() -> None:
+    """Strip bracketed IPv6 entries before httpx parses NO_PROXY.
+
+    A stale ``[::1]`` entry makes httpx/httpx2 read ``:1]`` as a port and abort
+    every model request. Normalize the process environment in place so both the
+    OpenAI SDK and LangChain see the same valid exclusion list.
+    """
+
+    import os
+
+    for name in ("NO_PROXY", "no_proxy"):
+        value = os.environ.get(name)
+        if not value:
+            continue
+        parts = [part.strip().strip("[]") for part in value.split(",") if part.strip()]
+        os.environ[name] = ",".join(dict.fromkeys([*parts, "localhost", "127.0.0.1", "::1"]))
+
+
 def build_chat_model(
     profile: Profile,
     *,
     model: str = "",
+    reasoning_effort: str = "",
     environ: Mapping[str, str] | None = None,
     max_retries: int | None = None,
 ) -> Any:
     """A LangChain ``BaseChatModel`` for *profile* (no request is made)."""
 
+    _normalize_process_proxy_env()
     profile.validate()
     if max_retries is not None and (type(max_retries) is not int or not 0 <= max_retries <= 10):
         raise ConfigurationError("max_retries must be an integer from 0 to 10")
@@ -104,6 +139,9 @@ def build_chat_model(
     environment = None if environ is None else dict(environ)
     model_name = profile.resolve_model(model)
     protocol = provider.protocol
+    if reasoning_effort and reasoning_effort not in native_reasoning_efforts(profile, model_name):
+        raise ConfigurationError("The selected model does not support the requested reasoning effort.")
+    effort = reasoning_effort or profile.options.get("reasoning_effort")
     stream_thinking = profile.options.get("stream_thinking")
     budget = 0 if stream_thinking is False else _thinking_budget(profile)
     # Whether the user asked for reasoning at all, as opposed to the default budget
@@ -122,21 +160,13 @@ def build_chat_model(
         if provider.auth == "none":
             api_key = _LOCAL_API_KEY_PLACEHOLDER
         module = _load("langchain_openai", profile)
-        default_surface = "responses" if protocol == "openai-responses" else "chat"
-        from urllib.parse import urlsplit
-        entered_path = urlsplit(profile.base_url or "").path.rstrip("/").lower()
-        if entered_path.endswith("/chat/completions"):
-            default_surface = "chat"
-        elif entered_path.endswith("/responses"):
-            default_surface = "responses"
-        surface = _string_option(profile, "api", default_surface).lower()
-        if surface not in {"chat", "responses"}:
-            raise ConfigurationError(f"profile '{profile.id}' options.api must be 'chat' or 'responses'")
+        surface = openai_api_surface(profile)
         kwargs = _common_kwargs(profile, max_retries, openai_stream=True)
         kwargs.update({"model": model_name, "api_key": api_key, "base_url": endpoint})
+        if reasoning_effort and reasoning_effort != "none":
+            kwargs.pop("temperature", None)
         if _max_output_tokens(profile):
             kwargs["max_tokens"] = _max_output_tokens(profile)
-        effort = profile.options.get("reasoning_effort")
         if surface == "responses":
             kwargs["use_responses_api"] = True
             # Only when asked: `reasoning` is accepted by reasoning models alone, and
@@ -147,7 +177,7 @@ def build_chat_model(
             # surface a separate `reasoning_effort` next to `reasoning` is forwarded
             # as an unknown argument by some langchain-openai versions.
             reasoning: dict[str, str] = {}
-            if budget > 0 and thinking_requested:
+            if budget > 0 and thinking_requested and effort != "none":
                 reasoning["summary"] = "detailed"
             if effort is not None:
                 reasoning["effort"] = str(effort)
@@ -156,7 +186,14 @@ def build_chat_model(
         elif effort is not None:
             kwargs["reasoning_effort"] = str(effort)
         from .openai_compatibility import compatible_chat_model
-        return compatible_chat_model(module.ChatOpenAI, kwargs)
+        # ChatOpenAI documents that it does not preserve provider-specific reasoning fields.
+        # DeepSeek and other OpenAI-compatible endpoints stream their chain of thought in
+        # `reasoning_content`, so use the subclass that keeps it when the package is present.
+        from .reasoning_shim import install_reasoning_shim
+        chat_class = install_reasoning_shim() or module.ChatOpenAI
+        return compatible_chat_model(
+            chat_class, kwargs, require_reasoning_effort=bool(reasoning_effort)
+        )
 
     if protocol == "anthropic-messages":
         endpoint = _require_endpoint(profile)
@@ -164,20 +201,41 @@ def build_chat_model(
         module = _load("langchain_anthropic", profile)
         kwargs = _common_kwargs(profile, max_retries)
         kwargs.update({"model": model_name, "api_key": api_key, "base_url": endpoint})
-        if _max_output_tokens(profile):
-            kwargs["max_tokens"] = _max_output_tokens(profile)
+        output_limit = _max_output_tokens(profile)
+        if output_limit:
+            kwargs["max_tokens"] = output_limit
         # The stock Anthropic preset thinks by default; a custom Anthropic-protocol
         # profile (a proxy, Bedrock-style gateway) thinks when asked, by the same
         # switches the Responses branch honours.
-        if budget > 0 and (thinking_requested or profile.preset == "anthropic"):
+        adaptive = claude_uses_adaptive_thinking(
+            profile, model_name, explicit_effort=bool(reasoning_effort)
+        )
+        if reasoning_effort:
+            kwargs["effort"] = reasoning_effort
+        if adaptive:
+            if reasoning_effort or stream_thinking is True:
+                kwargs["thinking"] = {
+                    "type": "adaptive",
+                    "display": "omitted" if stream_thinking is False else "summarized",
+                }
+                kwargs.pop("temperature", None)
+        elif budget > 0 and (thinking_requested or profile.preset == "anthropic"):
             thinking_tokens = max(1024, budget)
+            if output_limit and provider.supports_max_output_tokens:
+                # Manual thinking requires at least 1024 tokens and must leave
+                # room for the answer. Keep the explicit output ceiling.
+                if output_limit <= 1024:
+                    if thinking_requested or reasoning_effort:
+                        raise ConfigurationError(
+                            "Claude manual thinking requires a maximum output limit above 1024 tokens."
+                        )
+                    return module.ChatAnthropic(**kwargs)
+                thinking_tokens = min(thinking_tokens, max(1024, output_limit - 2048))
+            else:
+                floor = max(4096, thinking_tokens + 2048)
+                kwargs["max_tokens"] = max(int(kwargs.get("max_tokens") or 0), floor)
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": thinking_tokens}
             kwargs.pop("temperature", None)  # Anthropic refuses temperature with thinking
-            # Anthropic requires max_tokens > budget_tokens. A user-set max_output_tokens
-            # below the budget used to survive `setdefault` untouched, and every request
-            # was then rejected; raise it to the floor instead of leaving it.
-            floor = max(4096, thinking_tokens + 2048)
-            kwargs["max_tokens"] = max(int(kwargs.get("max_tokens") or 0), floor)
         return module.ChatAnthropic(**kwargs)
 
     if protocol == "google-genai":
@@ -186,10 +244,8 @@ def build_chat_model(
         # wizard. Silently ignoring it here would send their gateway's key to Google
         # instead -- a credential to a provider they did not choose. Refuse before
         # anything else, so the message is this one and not "install a package".
-        # `base_url`, not `endpoint`: the latter resolves to the preset's own default
-        # (https://generativelanguage.googleapis.com), so testing it would refuse
-        # every stock Gemini profile. Only a user override is a problem here.
-        if profile.base_url.strip():
+        # The desktop saves the default URL explicitly. Allow that same endpoint.
+        if profile.endpoint != provider.base_url.rstrip("/"):
             raise ConfigurationError(
                 "profile '%s' sets a base URL, which the Gemini protocol does not "
                 "send: the request would go to Google with this key. Use the "
@@ -201,7 +257,9 @@ def build_chat_model(
         kwargs.update({"model": model_name, "google_api_key": api_key})
         if _max_output_tokens(profile):
             kwargs["max_output_tokens"] = _max_output_tokens(profile)
-        if "thinking_budget_tokens" in profile.options or stream_thinking is not None:
+        if reasoning_effort:
+            kwargs["thinking_level"] = reasoning_effort
+        elif "thinking_budget_tokens" in profile.options or stream_thinking is not None:
             kwargs["thinking_budget"] = budget
         if stream_thinking is not None or budget > 0:
             kwargs["include_thoughts"] = budget > 0

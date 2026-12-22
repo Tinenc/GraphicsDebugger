@@ -1,0 +1,217 @@
+{
+  "dfBase": "b926fccd3",
+  "breadSource": "3906e66b19a30521cc5f6c8f486bd43de2eb9e80",
+  "breadVersion": "1.46.150",
+  "renderdocTag": "v1.46",
+  "renderdocTagCommit": "e4bd23b671d3d5a747ff5221dbe08a63eb6ca200",
+  "deploymentValidation": "valid",
+  "binarySha256": {
+    "integrations/replaylab/python/renderdoc_mcp_bridge/shader_bound_compile.py": "12d46210a95db1a1ab6e17c4657fcf26445b42e44a309cb15ae3ebab6bd408ea",
+    "qTinecmaTool.exe": "416b853c854c657492b7525f5e384bc3bc7a6e92719e483c69d85153de2c2ed6",
+    "TinecmaTool.dll": "7e2b7bc8d68ef773975ee25b395ece5874fb9f5120628be4d8deb959bd92c069",
+    "TinecmaToolcmd.exe": "ff4890fc7aad2fd6c77d674f1aacd7cfdf995b04ac7830eee0f6a7542cd42158",
+    "x86/TinecmaTool.dll": "8231f6a238cd4bdc0531419b6a449f04955ba64d73768cf68ffef300ae849eaf",
+    "x86/TinecmaToolcmd.exe": "3224c8ae921c71b9198fdb739d28031cdfd342eb62db8d49b2f7d6ea16b7713d",
+    "renderdoc.pyd": "97ee4569fa2975e1a0fab96d014c21818da5f9bcc43cf9a8f7d2e7320518b4a1",
+    "qrenderdoc.pyd": "dbb6573c41bb2797bc099eeee5087075fcf3a57981837248191e863376cad64c",
+    "replaylab/BreadMCP.exe": "951d34184825431ddcb02a1f608a413a871a39fb8596d7a073970a75f13d83bb",
+    "replaylab/replaylab-ai.exe": "59f07ca2c604608660dae7fa6b5a154bed0e9902c49e3190621f6159fbab4ea4",
+    "replaylab/ReplayLabInternal.exe": "e5889296355e0cf39aa073f0da6ba27414ea73b091c87464e7efe69ccb3c6d24",
+    "replaylab/ReplayLabShaderTools.exe": "02f3d94cced0c0557d69cd6149cc8ca6c6aaff6719737bbbb1d308711256cb45"
+  },
+  "tests": {
+    "agent": {
+      "tests": 2099,
+      "skipped": 15,
+      "errors": 0,
+      "failures": 7,
+      "passed": 2077,
+      "junitSha256": "9162aefc4522367ad07f7ea0c1607033591e061d472e1fe5f7be1cc9a57600a1"
+    },
+    "agent2": {
+      "tests": 2099,
+      "skipped": 15,
+      "errors": 0,
+      "failures": 0,
+      "passed": 2084,
+      "junitSha256": "c3cc88c4c8b3c0799615689e912aefa7e32f67b143eb088d23333728984fd7e3"
+    },
+    "agent-final": {
+      "tests": 2099,
+      "skipped": 3,
+      "errors": 0,
+      "failures": 0,
+      "passed": 2096,
+      "junitSha256": "5487628d656696efa4941f50008772834cd43112db4413ee10a1d219b3828947"
+    },
+    "codex": {
+      "tests": 9,
+      "skipped": 0,
+      "errors": 0,
+      "failures": 0,
+      "passed": 9,
+      "junitSha256": "487b0c36b74cc5b920e785673bd7e32240db109d248177c4f6f0c27a1f1516a3"
+    },
+    "pack": {
+      "tests": 50,
+      "skipped": 1,
+      "errors": 0,
+      "failures": 0,
+      "passed": 49,
+      "junitSha256": "d3169caf2287572f67001ee5777219f86c637953ce966429655ce8484edd8299"
+    },
+    "host": {
+      "tests": 10653,
+      "skipped": 337,
+      "errors": 0,
+      "failures": 3,
+      "passed": 10313,
+      "junitSha256": "674ea8ec701f53a709dccef432a677749d0cfaeab0aec5d30178de7e175a42c5"
+    },
+    "host-retest": {
+      "tests": 65,
+      "skipped": 1,
+      "errors": 0,
+      "failures": 1,
+      "passed": 63,
+      "junitSha256": "47d81903bda9d1244e5c8ce072bc382382897a34fa62ff865ab7307fcc6cef8f"
+    },
+    "host-retest2": {
+      "tests": 65,
+      "skipped": 0,
+      "errors": 0,
+      "failures": 1,
+      "passed": 64,
+      "junitSha256": "60643fd0cea4b4e73f8ca90032978eed788b481d88920106ab52cffcc05ff836"
+    },
+    "host-retest3": {
+      "tests": 517,
+      "skipped": 9,
+      "errors": 0,
+      "failures": 0,
+      "passed": 508,
+      "junitSha256": "7e16448a7ec6ce44f1dfcc24e1612ca4ca61d560acfd53af818e44d0ab765f3c"
+    }
+  },
+  "replay": {
+    "annotationAndMesh": {
+      "checks": [
+        "fresh owned capture context",
+        "fixture has two draw events",
+        "annotation observation is a draw",
+        "brush enabled with capture",
+        "canvas appears in texture viewer",
+        "actions above the drawing canvas",
+        "history follows Fit across toolbar rows",
+        "actions are grouped on the upper right",
+        "toolbar controls fit within the canvas width",
+        "add waits for marks",
+        "Cancel has a red background",
+        "marks enable attachment",
+        "Add to conversation has a green background",
+        "navigation leaves frozen canvas visible",
+        "current EID changed after drawing",
+        "one visible marked image with hidden original",
+        "images retain drawing EID after navigation",
+        "brush resumes existing marks",
+        "update replaces pair instead of duplicating",
+        "chip reopens pinned snapshot after navigation",
+        "remove keeps annotation pair atomic",
+        "UV viewport toggle is available",
+        "live UV geometry contains captured triangle",
+        "UV channel selector populated",
+        "bound texture selector populated",
+        "captured texture loaded in UV viewport",
+        "texture channel control R",
+        "texture channel control G",
+        "texture channel control B",
+        "texture channel control A",
+        "single channel reflected by native control",
+        "Face selection tool available",
+        "Face selects captured UV component",
+        "Face selects exactly one component",
+        "Face UV selection highlights native 3D vertices",
+        "Point selection tool available",
+        "Point selects captured UV component",
+        "Point selects exactly one component",
+        "Point UV selection highlights native 3D vertices",
+        "Edge selection tool available",
+        "Edge selects captured UV component",
+        "Edge selects exactly one component",
+        "Edge UV selection highlights native 3D vertices",
+        "DCC controls and FOV are present",
+        "Maya navigation preset can be selected",
+        "FOV can be adjusted",
+        "mesh-gpu.png is a real nonempty snapshot",
+        "mesh-gpu.png contains visible geometry",
+        "uv-evidence.png is a real nonempty snapshot",
+        "uv-evidence.png contains visible geometry"
+      ],
+      "exitCode": 0,
+      "captureUnchanged": true
+    },
+    "annotationAutoSendMock": {
+      "checks": [
+        "fresh owned capture context",
+        "fixture has two draw events",
+        "annotation observation is a draw",
+        "brush enabled with capture",
+        "canvas appears in texture viewer",
+        "drawing is ready but still uncommitted",
+        "composer accepts Question from the other conversation",
+        "Enter submits Question from the other conversation",
+        "another conversation does not receive the draft",
+        "original conversation retains its uncommitted drawing",
+        "current EID differs from the drawing EID",
+        "composer accepts What does the marked region show?",
+        "Enter submits What does the marked region show?",
+        "Enter attached exactly one image pair to the original conversation",
+        "both images have their own role and contain different pixels",
+        "both images retain the drawing EID and same nonempty mark set",
+        "manual add makes a mark available for editing",
+        "clearing an existing mark empties the editor",
+        "composer accepts What is visible without an annotation?",
+        "Enter submits What is visible without an annotation?",
+        "cleared marks do not submit the previously attached pair"
+      ],
+      "exitCode": 0,
+      "captureUnchanged": true
+    },
+    "cbuffer": {
+      "baseline.png": "4bb065d02e91dc6be86caab222d6bace48a9f9ea464ca6ffe22e35b3eacb8f54",
+      "cbuffer-edited.png": "777fa6dd6f2ef9a911dbbcd0da0a5c9d15bd4ec5af78978101b36cbe6eea8e96",
+      "restored.png": "4bb065d02e91dc6be86caab222d6bace48a9f9ea464ca6ffe22e35b3eacb8f54"
+    },
+    "shader": {
+      "baseline.png": "4bb065d02e91dc6be86caab222d6bace48a9f9ea464ca6ffe22e35b3eacb8f54",
+      "restored.png": "4bb065d02e91dc6be86caab222d6bace48a9f9ea464ca6ffe22e35b3eacb8f54",
+      "shader-edited.png": "d18a54e16f19b8e36155f4073d9d62cdf0399dd9319119f589fc734a6a873dee"
+    },
+    "mcp11": {
+      "tools": 271,
+      "api": "GraphicsAPI.D3D11",
+      "ping": "ok"
+    },
+    "mcp12": {
+      "tools": 271,
+      "api": "GraphicsAPI.D3D12",
+      "ping": "ok"
+    },
+    "dfReplay": {
+      "api": "GraphicsAPI.D3D12",
+      "frame": 11641,
+      "actions": 823
+    },
+    "globalMcp": {
+      "loaded": true,
+      "api": "GraphicsAPI.D3D12",
+      "renderer": "GraphicsAPI.D3D12",
+      "frameNumber": 11641,
+      "draws": 737,
+      "dispatches": 86,
+      "stats_note": "Stats not available in this RenderDoc version",
+      "triangles": 2885735,
+      "stats_source": "computed_from_actions"
+    }
+  }
+}

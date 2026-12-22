@@ -33,6 +33,7 @@ def generate() -> str:
             "configurationMode": preset.configuration_mode, "protocol": preset.protocol,
             "auth": preset.auth, "authenticationUi": preset.authentication_ui,
             "supportsModelDiscovery": preset.supports_model_discovery,
+            "supportsMaxOutputTokens": preset.supports_max_output_tokens,
             "supportsManagedLogin": preset.subscription_login_mode != "none",
             "subscriptionLoginMode": preset.subscription_login_mode,
             "interactiveTerminalRequired": preset.subscription_login_mode == "terminal",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -53,8 +54,12 @@ def compile_trial(service: Any, workspace_path: str | Path, source_text: str,
         raise ValueError("diagnostic label must contain at most 200 characters")
     source = source_text.encode("utf-8")
     root = service._workspace_root(workspace_path)
+    toolchain_refreshed = service.prepare_compile_binding(
+        root, expected_source_sha256=expected_source_sha256,
+        host_instance_id=os.environ.get("REPLAYLAB_HOST_INSTANCE_ID"),
+    )
     with ws._lock_for(root), ws._WorkspaceFileLock(root):
-        manifest = service._load_manifest(root)
+        manifest = service._load_manifest(root, compile_only=True)
         canonical_path = ws._source_path(root, manifest)
         canonical_before = ws._source_bytes(canonical_path)
         if hashlib.sha256(canonical_before).hexdigest() != expected_source_sha256:
@@ -78,6 +83,7 @@ def compile_trial(service: Any, workspace_path: str | Path, source_text: str,
             "schema": "bread-shader-diagnostic-candidate/v1", "ok": False,
             "diagnosticOnly": True, "applied": False, "published": False,
             "comparisonCompleted": False, "phase": "compile",
+            "toolchainRefreshed": toolchain_refreshed,
             "sourcePreserved": True, "workspacePath": str(root),
             "workspaceId": manifest["workspaceId"], "label": label,
             "expectedSourceSha256": expected_source_sha256,

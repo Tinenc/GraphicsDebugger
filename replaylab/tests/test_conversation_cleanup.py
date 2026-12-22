@@ -200,5 +200,5 @@ def test_gui_persists_intent_before_mutation_and_does_not_restore_deleted_chat()
     assert deletion.index("saveConversations();") < deletion.index("runCLIAsync(")
     load = source.split("void AIAssistant::loadConversations()", 1)[1].split(
         "void AIAssistant::saveConversations()", 1)[0]
-    assert "conversationDeletionRequested(taskEventRoot(), thread.id)" in load
-    assert "removedDeletedConversations) && !m_ConversationStoreReadOnly" in load
+    assert "conversationDeletionRequested(eventRoot, thread.id)" in load
+    assert "if(repairedConnectionSelections || removedDeletedConversations)" in load

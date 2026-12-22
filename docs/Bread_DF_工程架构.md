@@ -1,6 +1,8 @@
 # DF + RenderDocBread 工程架构
 
-本分支已更新到 RenderDocBread `1.46.142`，保留 DF 原有抓帧和应用标识。来源与固定提交见 [UPSTREAM.md](../integrations/renderdoc-bread/UPSTREAM.md)。初次集成验证见[历史报告](Bread_DF_验证报告_2026-11-16.md)，圈选分析、可视化回复与网格升级见[本次更新](Bread_DF_圈选分析与网格查看器_2026-11-24.md)。
+本分支已更新到 RenderDocBread `1.46.150`，保留 DF 原有抓帧和应用标识。来源与固定提交见 [UPSTREAM.md](../integrations/renderdoc-bread/UPSTREAM.md)。初次集成验证见[历史报告](Bread_DF_验证报告_2026-11-16.md)，圈选分析、可视化回复与网格升级见[历史更新](Bread_DF_圈选分析与网格查看器_2026-11-24.md)。
+
+本次合入范围与实测结果见[1.46.150 验证记录](Bread_DF_验证报告_2026-12-22.md)。
 
 ## 1. 进程与数据流
 

@@ -13,11 +13,14 @@ from replaylab_agent.acp_session import PromptResult
 from replaylab_agent.agent_context import ProviderContext
 from replaylab_agent.agent_contracts import OrchestratorConfig, RunRequest
 from replaylab_agent.agent_report import TaskReportStore
+from replaylab_agent.conversation import ConversationTurn, render_conversation_prompt
 from replaylab_agent.deep_engine import DeepAgentsEngine
 from replaylab_agent.native_engine import NativeAgentEngine
 from replaylab_agent.native_mcp import build_native_mcp_route
 from replaylab_agent.profiles import Profile
+from replaylab_agent.task_review import requests_effect_explanation, requests_visual_explanation
 from test_deepagents_framework_integration import ToolCallingFakeModel, _catalog, _message
+from test_rt_annotation import envelope as annotation_envelope
 
 
 def assessment(verdict="complete"):
@@ -136,6 +139,298 @@ async def test_transports_forward_the_full_layered_visual_review(tmp_path, monke
     assert 'final review is complete' not in result.text
     state = store.task_review_state()
     assert state['fresh'] and state['review']['visualReview']['checks'] == checks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["api", "acp", "codex"])
+@pytest.mark.parametrize("follow_up", [False, True], ids=["annotation", "follow-up"])
+async def test_missing_marked_implementation_code_is_repaired_in_same_turn(tmp_path, monkeypatch, protocol, follow_up):
+    from src.task_completion_review import VISUAL_CHECKS
+    from src.task_report import task_report_state_path
+
+    task_id = "marked-code-delivery"
+    config = OrchestratorConfig(event_root=tmp_path / "events", workspace_base=tmp_path / "turns",
+                                log_root=tmp_path / "logs")
+    store = TaskReportStore(task_id, config.event_root)
+    source = annotation_envelope()
+    source.request.content = "How is this marked effect calculated?"
+    if follow_up:
+        source.messages = [source.request, ConversationTurn(role="assistant", content="This is a shader effect.")]
+        source.request = ConversationTurn(role="user", content="Where is the implementation code for this effect?")
+    question = source.request.content
+    prompt = render_conversation_prompt(source)
+    checks = {key: f"Reviewed {key} against the published evidence" for key in VISUAL_CHECKS}
+    answer = {"overview": "Two layers create the marked wet surface.",
+              "steps": [{"text": "The first pass calculates a droplet mask.", "events": [21]},
+                        {"text": "The second pass modulates the final highlight.", "events": [22]}],
+              "combined": "The masks and roughness changes combine over the same baseline."}
+    review = dict(assessment(), visual_review="Reviewed the comparison, flow and implementation evidence.",
+                  visual_checks=checks, reviewed_answer=answer)
+    comparison_titles = ["Captured baseline", "Droplets", "Streaks", "Combined result"]
+    initial_visual = "a" * 64
+    repaired_visual = "b" * 64
+    initial_work = []
+    continuation_prompts = []
+
+    def publish_visual(implementation: bool) -> None:
+        # Simulate a Host-validated report inventory. All rendering analysis and
+        # comparisons already passed before the first completion attempt.
+        cards = [{"type": "compare", "title": title} for title in comparison_titles]
+        cards.append({"type": "diagram", "title": "Captured shader flow", "nodes": [
+            {"id": f"stage-{index}", "imageCount": int(index >= 4),
+             "codeBlockCount": int(implementation and index == 2)}
+            for index in range(6)
+        ]})
+        presentation = {
+            "cards": cards,
+            "shaderCodeGaps": [],
+            "shaderImplementationCodeCount": int(implementation),
+        }
+        if not follow_up:
+            presentation["markedEffect"] = {"needsFinalReplay": [], "needsDiagram": False, "missingLayerViews": [],
+                                            "missingFinalLayerComparisons": [], "missingInputTextures": [],
+                                            "relatedEvents": [21, 22], "combinedBaselineMismatch": False}
+        store.register_reply_visual(repaired_visual if implementation else initial_visual, presentation)
+
+    def produce_first_draft() -> None:
+        initial_work.append("controlled replay and capture shader analysis")
+        publish_visual(implementation=False)
+
+    def repair_draft(continuation: str) -> None:
+        continuation_prompts.append(continuation)
+        rejected = store.task_review_state()
+        assert not rejected["fresh"] and rejected["review"] is None
+        assert "implementation" in rejected["reviewError"].lower()
+        assert rejected["visualPublication"]["id"] == initial_visual
+        assert rejected["effectDeliveryGaps"] == ["shader-implementation"]
+        assert "implementation" in continuation.lower()
+        assert "same task" in continuation
+        publish_visual(implementation=True)
+
+    if protocol == "api":
+        class Model(ToolCallingFakeModel):
+            def _generate(self, messages, *args, **kwargs):
+                if not self.seen_messages:
+                    produce_first_draft()
+                latest = messages[-1]
+                if isinstance(latest, HumanMessage) and "completion self-review" in str(latest.content):
+                    repair_draft(str(latest.content))
+                return super()._generate(messages, *args, **kwargs)
+
+        model = Model(responses=[_message("record_task_review", review, "premature"),
+                                 AIMessage(content="First draft with visual comparisons and a flowchart."),
+                                 _message("record_task_review", review, "complete"),
+                                 AIMessage(content="Final review completed.")])
+        engine = DeepAgentsEngine(catalog=_catalog(tmp_path), config=config, deepagents_module=deepagents,
+                                  model_factory=lambda *args: model)
+        profile = Profile(id="offline", preset="openai", model="offline", api_key_env="UNUSED")
+    else:
+        instances = []
+
+        class Session:
+            def __init__(self, *args, **kwargs):
+                instances.append(self)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def close(self):
+                pass
+
+            async def prompt(self, text, **kwargs):
+                if not initial_work:
+                    assert question in text
+                    produce_first_draft()
+                    with pytest.raises(ValueError, match="(?i)implementation"):
+                        store.record_task_review(**review)
+                    return PromptResult("First draft with visual comparisons and a flowchart.", [], "end_turn", 0)
+                repair_draft(text)
+                store.record_task_review(**review)
+                return PromptResult("Final review completed.", [], "end_turn", 0)
+
+            async def run(self, text, **kwargs):
+                assert kwargs["keep_thread"] is True
+                return await self.prompt(text, **kwargs)
+
+        monkeypatch.setattr("replaylab_agent.native_engine.build_native_mcp_route", lambda *args, **kwargs: None)
+        monkeypatch.setattr(ProviderContext, "agent_argv", lambda self: ["fake", "app-server"])
+        engine = NativeAgentEngine(catalog=_catalog(tmp_path), config=config, acp_session_factory=Session,
+                                   codex_connector_factory=Session)
+        profile = (Profile(id="native", preset="codex") if protocol == "codex" else
+                   Profile(id="native", preset="claude-code-acp", options={"allow_unsandboxed_agent": True}))
+
+    context = {"capture": {"loaded": True, "captureSessionId": "a" * 32, "capturePath": "offline.rdc"}}
+    result = await engine.run(RunRequest(prompt=prompt, task_id=task_id, profile=profile, context=context))
+    assert result.terminal_status == "completed", result.error
+    assert result.text.startswith(answer["overview"]) and "Final review completed." not in result.text
+    assert initial_work == ["controlled replay and capture shader analysis"]
+    assert len(continuation_prompts) == 1
+    if protocol == "api":
+        messages = model.seen_messages[-1]
+        assert sum(isinstance(item, HumanMessage) and question in str(item.content) for item in messages) == 1
+        assert sum(isinstance(item, ToolMessage) and item.tool_call_id == "premature" for item in messages) == 1
+    else:
+        assert len(instances) == 1
+    state = store.task_review_state()
+    assert state["fresh"] and state["review"]["visualReview"]["visualId"] == repaired_visual
+    assert not state.get("effectDeliveryGaps")
+    publication = state["visualPublication"]
+    assert publication["shaderImplementationCodeCount"] == 1
+    assert [card["title"] for card in publication["cards"] if card["type"] == "compare"] == comparison_titles
+    sidecar = json.loads(task_report_state_path(config.event_root, task_id).read_text(encoding="utf-8"))
+    assert sidecar["replyVisuals"] == [{"id": repaired_visual}]
+
+
+def test_effect_review_rejects_no_publication_and_no_optional_review_fields(tmp_path):
+    store = TaskReportStore("unpublished-effect", tmp_path / "events")
+    store.begin_task_review("a" * 64, effect_explanation=True)
+    with pytest.raises(ValueError, match="Captured effect explanation is missing"):
+        store.record_task_review(**assessment())
+    state = store.task_review_state()
+    assert not state["fresh"] and state["review"] is None
+    assert set(state["effectDeliveryGaps"]) == {"comparison", "diagram", "shader-implementation"}
+
+
+@pytest.mark.parametrize(("question", "marked", "has_capture", "required"), [
+    pytest.param("How many draw calls render this captured effect?", True, True, False, id="draw-count"),
+    pytest.param("Which EID writes this texture?", True, True, False, id="lookup"),
+    pytest.param("这个水滴怎么计算的？", False, True, True, id="current-capture-mechanism"),
+    pytest.param("这个水滴怎么计算的？", False, False, False, id="no-capture"),
+    pytest.param("这个水滴怎么计算的？只回答文字。", True, True, False, id="text-only"),
+    pytest.param("How would I recreate this effect in Unity?", True, True, False, id="unity"),
+])
+def test_effect_delivery_scope_respects_requested_output(question, marked, has_capture, required):
+    source = annotation_envelope()
+    source.request.content = question
+    if not marked:
+        source.request.attachments.clear()
+    capture = {"loaded": has_capture, "captureSessionId": "a" * 32 if has_capture else ""}
+    assert requests_effect_explanation(source, None, marked_render_target=marked, capture=capture) is required
+
+
+@pytest.mark.parametrize(("question", "intent", "session", "required"), [
+    ("为什么这里的颜色比旁边暗？", None, "a" * 32, True),
+    ("Where did the marked region disappear?", None, "a" * 32, True),
+    ("查看当前事件", {"kind": "explain-current-event"}, "a" * 32, True),
+    ("1?", {"kind": "explain-current-event"}, "a" * 32, False),
+    ("为什么这个阶段的颜色变了？不用代码。", None, "a" * 32, True),
+    ("Which EID writes this texture?", None, "a" * 32, False),
+    ("为什么这里的颜色比旁边暗？只回答文字。", None, "a" * 32, False),
+    ("为什么这里的颜色比旁边暗？只需要文字。", None, "a" * 32, False),
+    ("Why is this area darker? No visuals.", None, "a" * 32, False),
+    ("Why is this area darker?", None, "", False),
+    ("How would I recreate this effect in Unity?", None, "a" * 32, False),
+    ("Generate the whole-frame rendering flow", None, "a" * 32, False),
+])
+def test_automatic_visual_scope_preserves_factual_and_separate_workflows(question, intent, session, required):
+    source = annotation_envelope()
+    source.request.content = question
+    capture = {"loaded": True, "captureSessionId": session}
+    assert requests_visual_explanation(source, intent, marked_render_target=False, capture=capture) is required
+
+
+@pytest.mark.parametrize("card", [{"type": "code"}, {"type": "diagram", "edgeCount": 0}])
+def test_visual_explanation_cannot_complete_with_only_code_or_an_unconnected_node(tmp_path, card):
+    store = TaskReportStore("incomplete-visual", tmp_path / "events")
+    store.begin_task_review("a" * 64, visual_explanation=True)
+    store.register_reply_visual("c" * 64, {"cards": [card]})
+    with pytest.raises(ValueError, match="needs a published visual"):
+        store.record_task_review(**assessment(), visual_review="Reviewed the preliminary card.")
+    assert store.task_review_state()["visualExplanationMissing"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["api", "acp", "codex"])
+async def test_capture_explanation_publishes_visual_without_a_follow_up(tmp_path, monkeypatch, protocol):
+    from src.visual_replies import publish
+
+    task_id = "automatic-visual"
+    question = "Why is this area darker after the composite pass?"
+    answer = "The composite pass attenuates the lit result with the mask."
+    context = {"capture": {"loaded": True, "captureSessionId": "a" * 32}}
+    config = OrchestratorConfig(event_root=tmp_path / "events", workspace_base=tmp_path / "turns",
+                                log_root=tmp_path / "logs")
+    store = TaskReportStore(task_id, config.event_root)
+    review = dict(assessment(), visual_review="The connected mask and composite clarify the dark region.")
+    continuations = []
+
+    def publish_explanation(prompt):
+        assert "Include a useful visual explanation in this answer" in prompt
+        assert store.task_review_state()["visualExplanationMissing"]
+        continuations.append(prompt)
+        publication = publish(
+            "Why the region darkens", [{"type": "diagram", "title": "Composite inputs", "nodes": [
+                {"id": "mask", "text": "Mask", "eventId": 20},
+                {"id": "composite", "text": "Composite", "eventId": 21},
+            ], "edges": [["mask", "composite"]]}], context,
+            capture_image=lambda *_: None, capture_mesh=lambda *_: None, authorize_file=Path,
+            root=tmp_path / "visuals",
+        )
+        store.register_reply_visual(publication["id"], publication["presentation"])
+
+    if protocol == "api":
+        class Model(ToolCallingFakeModel):
+            def _generate(self, messages, *args, **kwargs):
+                if not self.seen_messages:
+                    assert any("Include a useful visual explanation in this answer" in str(m.content) for m in messages)
+                latest = messages[-1]
+                if isinstance(latest, HumanMessage) and "completion self-review" in str(latest.content):
+                    publish_explanation(str(latest.content))
+                return super()._generate(messages, *args, **kwargs)
+
+        model = Model(responses=[_message("record_task_review", assessment(), "premature"),
+                                 AIMessage(content=answer),
+                                 _message("record_task_review", review, "complete"),
+                                 AIMessage(content=answer)])
+        engine = DeepAgentsEngine(catalog=_catalog(tmp_path), config=config, deepagents_module=deepagents,
+                                  model_factory=lambda *args: model)
+        profile = Profile(id="offline", preset="openai", model="offline", api_key_env="UNUSED")
+    else:
+        class Session:
+            def __init__(self, *args, **kwargs):
+                self.drafted = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def close(self):
+                pass
+
+            async def prompt(self, text, **kwargs):
+                if not self.drafted:
+                    self.drafted = True
+                    assert question in text and "Include a useful visual explanation" in text
+                    with pytest.raises(ValueError, match="needs a published visual"):
+                        store.record_task_review(**assessment())
+                else:
+                    publish_explanation(text)
+                    store.record_task_review(**review)
+                return PromptResult(answer, [], "end_turn", 0)
+
+            async def run(self, text, **kwargs):
+                assert kwargs["keep_thread"]
+                return await self.prompt(text, **kwargs)
+
+        monkeypatch.setattr("replaylab_agent.native_engine.build_native_mcp_route", lambda *args, **kwargs: None)
+        monkeypatch.setattr(ProviderContext, "agent_argv", lambda self: ["fake", "app-server"])
+        engine = NativeAgentEngine(catalog=_catalog(tmp_path), config=config, acp_session_factory=Session,
+                                   codex_connector_factory=Session)
+        profile = (Profile(id="native", preset="codex") if protocol == "codex" else
+                   Profile(id="native", preset="claude-code-acp", options={"allow_unsandboxed_agent": True}))
+
+    result = await engine.run(RunRequest(prompt=question, task_id=task_id, profile=profile, context=context))
+    assert result.terminal_status == "completed" and result.text == answer
+    assert len(continuations) == 1
+    state = store.task_review_state()
+    assert state["fresh"] and not state["visualExplanationMissing"]
+    assert state["visualPublication"]["cards"][0]["edgeCount"] == 1
+    assert state["visualPublication"]["shaderImplementationCodeCount"] == 0
 
 
 @pytest.mark.asyncio

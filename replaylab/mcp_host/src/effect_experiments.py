@@ -118,25 +118,6 @@ def run(server,workspace_path,expected_source_sha256,edits,observation_event_id=
             or (not final_output and not observation_event_id) or not 0 <= attachment_index <= 63):
         raise ValueError('A stage observation requires a positive event and a bounded RTV index')
     service=server._shader_workspace_service()
-    from .shader_workspace.errors import ManifestValidationError
-    root=service._workspace_root(workspace_path)
-    refreshed=False
-    try:
-        service._load_manifest(root)
-    except ManifestValidationError as error:
-        stale=str(error)
-        if not any(message in stale for message in (
-                'route catalog differs from the process-owned path','route capability changed after creation',
-                'route plan tool registry path mismatch','tool operation changed after workspace creation')):
-            raise
-        # The established migration revalidates the old record, preserves exact
-        # source/identity, archives provenance and discards stale execution proof.
-        old=service._load_manifest(root,allow_stale_route_bindings=True,validate_latest_candidate=False)
-        service.migrate_toolchain(workspace_path,workspace_path,
-            expected_route_plan_sha256=old['routePlan']['planSha256'],
-            expected_source_sha256=expected_source_sha256,in_place=True,
-            host_instance_id=server.os.environ.get('REPLAYLAB_HOST_INSTANCE_ID'))
-        refreshed=True
     status=service.status(workspace_path)
     if status.get('stage')not in ('vertex','fragment'):
         raise ValueError('Effect trials support vertex/fragment workspaces; compute requires a storage-aware debug/resource route')
@@ -226,6 +207,9 @@ def run(server,workspace_path,expected_source_sha256,edits,observation_event_id=
     if not canonical.get('compiled'):return dict(ok=False,phase='control-compile',control=canonical,applied=False)
     trial=service.compile_diagnostic_candidate(workspace_path,changed,expected_source_sha256,'effect trial: '+label[:160])
     if not trial.get('compiled'):return dict(ok=False,phase='trial-compile',trial=trial,applied=False)
+    refreshed = bool(canonical.get('toolchainRefreshed') or trial.get('toolchainRefreshed') or
+                     any(peer[leg].get('toolchainRefreshed')
+                         for peer in companions for leg in ('control', 'trial')))
     options=dict(eventId=observation_event_id,attachmentIndex=attachment_index,roi=region,flipY=flip_y,
                  blackPoint=0.,whitePoint=1.,displayTransfer=display_transfer)
     def compare(compiled,baseline,artifact_dir=None):
@@ -267,6 +251,7 @@ def run(server,workspace_path,expected_source_sha256,edits,observation_event_id=
     if not control_scope:
         return dict(ok=False,phase='baseline-control',control=control,applied=False,sourcePreserved=True,
                     observationEventId=observation_event_id,attachmentIndex=attachment_index,
+                    toolchainRefreshed=refreshed,
                     reason='Unchanged source does not yet reproduce a stable captured output; causal attribution is unavailable')
     evidence_root=server._event_texture_evidence_root()
     folder=evidence_root/'shader-effect-experiments'/('effect-'+uuid.uuid4().hex)

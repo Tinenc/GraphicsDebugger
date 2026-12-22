@@ -543,6 +543,40 @@ class DeepEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("effect grant", denied)
         self.assertEqual(calls, ["owned"])
 
+    async def test_delegate_can_publish_the_same_implementation_code_schema_as_main(self) -> None:
+        from src import server
+
+        engine, _ = self._engine(None)
+        run = deep_engine._DeepRun(engine, self._request("Explain this effect with code"),
+                                   mock.Mock(), event_root=self.events_root)
+        name = "publish_visual_reply"
+        host_tools = await server.mcp._build().list_tools()
+        specification = next(tool for tool in host_tools if tool.name == name)
+        calls = []
+
+        async def record_publication(**arguments):
+            calls.append(arguments)
+            return json.dumps({"published": True})
+
+        run.renderdoc_tool_map[name] = deep_engine._langchain_tool(
+            name, record_publication, description=specification.description,
+            args_schema=specification.inputSchema,
+        )
+        main = {tool.name: tool for tool in run.local_skill_tools()}
+        delegate = {tool.name: tool for tool in run.local_skill_tools(("workspace", "ui"))}
+        limited = {tool.name: tool for tool in run.local_skill_tools(("workspace",))}
+        self.assertEqual(main[name].args_schema, delegate[name].args_schema)
+        self.assertNotIn(name, limited)
+
+        arguments = {"title": "Shader implementation", "cards": [{
+            "type": "code", "title": "Layer calculation", "workspacePath": "owned-workspace",
+            "expectedSourceSha256": "a" * 64, "startLine": 10, "endLine": 12,
+        }]}
+        self.assertEqual(json.loads(await delegate[name].ainvoke(arguments)), {"published": True})
+        denied = await limited["invoke_bread_tool"].coroutine(name=name, arguments=arguments)
+        self.assertIn("effect grant", denied)
+        self.assertEqual(calls, [arguments])
+
     def _log(self, task_id: str) -> list[dict[str, Any]]:
         return [
             json.loads(line)
@@ -715,7 +749,7 @@ class DeepEngineTests(unittest.IsolatedAsyncioTestCase):
             ]
 
         engine, _fake = self._engine(script)
-        result = await engine.run(self._request("Explain EID 13353", task_id="t-child-failed"))
+        result = await engine.run(self._request("Explain EID 13353 in text only", task_id="t-child-failed"))
 
         self.assertEqual(result.terminal_status, "completed")
         self.assertEqual(result.children[0].status, "failed")
@@ -789,6 +823,7 @@ class DeepEngineTests(unittest.IsolatedAsyncioTestCase):
     async def test_ask_user_accepts_free_text_question_without_fake_choices(self) -> None:
         async def script(record: dict[str, Any]) -> list[dict[str, Any]]:
             ask = next(tool for tool in record["tools"] if tool.name == "ask_user")
+            self.assertTrue(ask.return_direct)
             schema = deep_engine._tool_input_schema(ask)
             self.assertEqual(schema["required"], ["question"])
             record["answer"] = await ask.coroutine(question="Which project directory?")
@@ -867,12 +902,23 @@ class DeepEngineTests(unittest.IsolatedAsyncioTestCase):
             id="custom", preset="custom-openai", model="model",
             base_url="https://api.example.test/v1",
         )
+        class OfflineTools(deep_engine.BreadMCPTools):
+            async def __aenter__(self):
+                return {}
+
+        tools = OfflineTools(request, self.config, self.events_root)
+        self.assertFalse(tools._image_input)
+        engine._tool_session_factory = lambda *_: tools
         result = await engine.run(request)
         self.assertEqual(result.terminal_status, "completed")
         self.assertEqual(result.text, "done")
         self.assertEqual([item["model"] for item in fake.created], ["chat", "responses"])
         self.assertIsNot(fake.created[0]["checkpointer"], fake.created[1]["checkpointer"])
         self.assertEqual(request.profile.options, {})
+        self.assertEqual(tools._protocol, "openai-responses")
+        self.assertTrue(tools._image_input)
+        self.assertFalse(tools._chat_image_companion)
+        engine._tool_session_factory = OfflineTools
 
         # An explicit Chat choice belongs to the user, not the compatibility retry.
         explicit = self._request("hi", task_id="t-chat-explicit")

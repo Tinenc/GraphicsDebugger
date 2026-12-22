@@ -37,6 +37,7 @@
 #include <functional>
 
 class AITurnRailWidget;
+class QLabel;
 class QTextBrowser;
 class QTimer;
 class QToolButton;
@@ -150,6 +151,8 @@ public:
 
 protected:
   void changeEvent(QEvent *event) override;
+  void hideEvent(QHideEvent *event) override;
+  void showEvent(QShowEvent *event) override;
   bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
@@ -167,6 +170,10 @@ private:
   };
 
   void render(bool preserveScroll = true);
+  void refreshTurnRail();
+  void updatePageControls();
+  void showPage(int page, const QString &messageId = QString());
+  int activityHistoryLimit(int messageIndex) const;
   void activateLink(const QUrl &url);
   void scrollToLatest();
   void detachFromTail();
@@ -196,11 +203,17 @@ private:
   };
 
   QVector<AIChatMessage> m_Messages;
+  QVector<int> m_PageOffsets{0, 0};
+  int m_Page = 0;
+  QString m_MessageToReveal;
   QHash<QString, QString> m_MessageAnchors;
   AITurnRailWidget *m_TurnRail = NULL;
   QTextBrowser *m_Browser = NULL;
   QToolButton *m_ScrollToLatest = NULL;
   QToolButton *m_SelectionAction = NULL;
+  QToolButton *m_PreviousPage = NULL;
+  QToolButton *m_NextPage = NULL;
+  QLabel *m_PageIndicator = NULL;
   QTimer *m_LiveTextTimer = NULL;
   QHash<QString, QString> m_LiveTextAnchors;
   QHash<QString, LiveTextCursor> m_LiveTextCursors;
@@ -240,6 +253,7 @@ private:
   bool m_SelectingText = false;
   bool m_UserScrollUpdatePending = false;
   bool m_ViewportAnchorRestorePending = false;
+  bool m_RenderPendingWhileHidden = false;
   bool m_RenderPendingWhileDetached = false;
   bool m_RenderPendingForSelection = false;
 };

@@ -1,5 +1,6 @@
 import asyncio
 import ast
+import errno
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 import types
 import unittest
 from unittest import mock
+from urllib.request import Request
 
 from src import internal_host
 from src import replaylab_host
@@ -87,6 +89,89 @@ class ReplayLabInternalHostTests(unittest.TestCase):
         self.assertEqual(internal_host.SERVICE_NAME, value["service"])
         request = opened.call_args.args[0]
         self.assertEqual("http://127.0.0.1:49743/health", request.full_url)
+
+    def test_reserved_preferred_ports_fall_back_to_an_os_assigned_port(self):
+        reserved = getattr(errno, "WSAEACCES", errno.EACCES)
+        listener = mock.sentinel.listener
+        default_port = internal_host.DEFAULT_PORT
+        preferred = range(default_port, default_port + internal_host.MAX_PORT_SCAN)
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(
+            os.environ, {"REPLAYLAB_INTERNAL_PORT": ""}
+        ), mock.patch.object(
+            internal_host,
+            "_loopback_listener",
+            side_effect=[OSError(reserved, "reserved")] * len(preferred) + [listener],
+        ) as bind:
+            self.assertIs(listener, internal_host._bind_loopback(Path(temporary)))
+        self.assertEqual([mock.call(port) for port in [*preferred, 0]], bind.call_args_list)
+
+    def test_explicit_port_does_not_fall_back(self):
+        with tempfile.TemporaryDirectory() as temporary, internal_host._loopback_listener(
+            0
+        ) as occupied:
+            port = occupied.getsockname()[1]
+            with mock.patch.dict(os.environ, {"REPLAYLAB_INTERNAL_PORT": str(port)}):
+                with self.assertRaises(OSError):
+                    internal_host._bind_loopback(Path(temporary))
+
+    def test_ensure_discovers_serving_child_fallback_and_reuses_it(self):
+        package_root = Path(internal_host.__file__).resolve().parents[1]
+        spawn = internal_host._spawn_detached
+        launched = []
+
+        def start(command):
+            child = spawn(command)
+            launched.append(child)
+            return child
+
+        with tempfile.TemporaryDirectory() as temporary, internal_host._loopback_listener(
+            0
+        ) as occupied, mock.patch.dict(
+            os.environ, {"PYTHONPATH": str(package_root), "REPLAYLAB_INTERNAL_PORT": ""}
+        ):
+            root = Path(temporary) / "runtime"
+            blocked_port = occupied.getsockname()[1]
+            # Keep this subprocess off the installed application's fixed ports.
+            configure = (
+                "from src import internal_host; "
+                f"internal_host.DEFAULT_PORT = {blocked_port}; "
+                "internal_host.MAX_PORT_SCAN = 1; "
+                "raise SystemExit(internal_host.main())"
+            )
+            try:
+                with mock.patch.object(internal_host, "_spawn_detached", side_effect=start), (
+                    mock.patch.object(
+                        internal_host,
+                        "_self_command",
+                        side_effect=lambda args: [sys.executable, "-c", configure, *args],
+                    )
+                ):
+                    started = internal_host.ensure(root, os.getpid())
+                    reused = internal_host.ensure(root, os.getpid())
+                self.assertTrue(started["started"])
+                self.assertFalse(reused["started"])
+                self.assertEqual(1, len(launched))
+                self.assertNotEqual(blocked_port, started["port"])
+                self.assertEqual(started["port"], reused["port"])
+                self.assertEqual(started["hostInstanceId"], reused["hostInstanceId"])
+                token = internal_host._paths(root)["token"].read_text(encoding="ascii").strip()
+                request = Request(
+                    started["endpoint"] + "/project-operation",
+                    data=_request(),
+                    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                )
+                with internal_host._LOOPBACK_OPENER.open(request, timeout=5) as response:
+                    result = json.load(response)
+                self.assertEqual([], result["result"]["projects"])
+            finally:
+                if launched:
+                    internal_host._paths(root)["shutdown"].touch()
+                    child = launched[0]
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.terminate()
+                        child.wait(timeout=5)
 
     def test_internal_lifecycle_is_disjoint_from_external_mcp_lifecycle(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -39,7 +39,7 @@ class ACPTerminals:
             line = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
         else:
             line = shlex.join(argv)
-        backend = DesktopShellBackend(root_dir=directory, virtual_mode=True, timeout=120,
+        backend = DesktopShellBackend(root_dir=directory, virtual_mode=False, timeout=120,
             max_output_bytes=min(max(int(output_byte_limit or 100_000), 1024), 100_000),
             env=environment, inherit_env=False)
         identity = uuid.uuid4().hex

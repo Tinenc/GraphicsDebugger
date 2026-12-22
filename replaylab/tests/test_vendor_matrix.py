@@ -36,9 +36,8 @@ def test_call_budget_rejects_before_real_langchain_model_generation():
 
 def test_model_constructor_retry_override_and_token_limit_reach_sdk():
     profile = Profile(id="local", preset="ollama", model="fixed-model", options={"max_output_tokens": 1200})
-    with mock.patch("replaylab_agent.connectors.langchain_models._load") as load:
-        build_chat_model(profile, max_retries=0)
-    kwargs = load.return_value.ChatOpenAI.call_args.kwargs
+    with mock.patch("replaylab_agent.connectors.reasoning_shim.install_reasoning_shim", return_value=dict):
+        kwargs = build_chat_model(profile, max_retries=0)
     assert kwargs["max_retries"] == 0
     assert kwargs["max_tokens"] == 1200
     assert kwargs["model"] == "fixed-model"

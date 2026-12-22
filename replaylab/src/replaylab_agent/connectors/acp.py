@@ -36,6 +36,7 @@ from ..errors import (
     ProviderCapabilityError,
     ProviderRequestError,
 )
+from ..process_env import deepseek_harness_auth_source, require_managed_acp_login
 from .codex_app_server import (
     DeltaCallback,
     ExternalAgentResult,
@@ -58,6 +59,8 @@ _ACP_TRANSPORT_SHUTDOWN_TIMEOUT = 15.0
 _ACP_FINAL_PIPE_DRAIN_TIMEOUT = 0.5
 _ACP_TRANSPORT_MAX_BYTES = ACP_MAX_MESSAGE_BYTES
 _ACP_STDERR_TAIL_BYTES = 4000
+_ACP_EFFORT_PRELOAD_SECONDS = 6.0
+_ACP_EFFORT_MODEL_SECONDS = 2.0
 _CURSOR_PROVIDER_ID = "cursor-acp"
 _ACP_PROVIDER_ERROR_UPDATE_KINDS = frozenset({
     "agent_error",
@@ -441,6 +444,13 @@ class _ACPSDK:
     allowed_outcome_type: type[Any] | None
     denied_outcome_type: type[Any] | None
     decline_elicitation_response_type: type[Any] | None
+    accept_elicitation_response_type: type[Any] | None
+    read_text_file_response_type: type[Any] | None
+    write_text_file_response_type: type[Any] | None
+    create_terminal_response_type: type[Any] | None
+    terminal_output_response_type: type[Any] | None
+    wait_terminal_exit_response_type: type[Any] | None
+    terminal_exit_status_type: type[Any] | None
 
 
 def _load_acp_sdk() -> _ACPSDK:
@@ -497,6 +507,13 @@ def _load_acp_sdk() -> _ACPSDK:
         ),
         denied_outcome_type=getattr(schema, "DeniedOutcome", None),
         decline_elicitation_response_type=getattr(schema, "DeclineElicitationResponse", None),
+        accept_elicitation_response_type=getattr(schema, "AcceptElicitationResponse", None),
+        read_text_file_response_type=getattr(schema, "ReadTextFileResponse", None),
+        write_text_file_response_type=getattr(schema, "WriteTextFileResponse", None),
+        create_terminal_response_type=getattr(schema, "CreateTerminalResponse", None),
+        terminal_output_response_type=getattr(schema, "TerminalOutputResponse", None),
+        wait_terminal_exit_response_type=getattr(schema, "WaitForTerminalExitResponse", None),
+        terminal_exit_status_type=getattr(schema, "TerminalExitStatus", None),
     )
 
 
@@ -895,9 +912,7 @@ async def _managed_agent_process(manager: Any, label: str):
         except LifecycleCleanupError:
             raise
         except Exception as cleanup_error:
-            raise LifecycleCleanupError(
-                f"{label} process cleanup failed"
-            ) from cleanup_error
+            raise LifecycleCleanupError(f"{label} process cleanup failed") from cleanup_error
 
     try:
         yield value
@@ -921,6 +936,13 @@ async def _managed_agent_process(manager: Any, label: str):
 
 
 
+def _acp_model_option(session: Any) -> Any:
+    return next((option for option in _field(session, "config_options", "configOptions") or [] if (
+        _enum_value(_field(option, "category")).lower() == "model"
+        or str(_field(option, "id") or "").lower() in {"model", "models"}
+    )), None)
+
+
 def _acp_selected_model(session: Any) -> str:
     """The model id the agent reports for this session, if it reports one at all.
 
@@ -929,28 +951,72 @@ def _acp_selected_model(session: Any) -> str:
     caller has to say so rather than imply the requested model was used.
     """
 
-    for option in _field(session, "config_options", "configOptions") or []:
-        category = _enum_value(_field(option, "category")).lower()
-        option_id = str(_field(option, "id") or "")
-        if category == "model" or option_id.lower() in {"model", "models"}:
-            return str(_field(option, "current_value", "currentValue") or "")
+    option = _acp_model_option(session)
+    if option is not None:
+        return str(_field(option, "current_value", "currentValue") or "")
     return str(_field(_field(session, "models"), "current_model_id", "currentModelId") or "")
+
+
+def _deepseek_harness_model_provider(model: str) -> str:
+    """The Harness ACP server encodes a provider/model pair as a JSON string."""
+
+    try:
+        route = json.loads(model)
+    except ValueError:
+        return ""
+    if isinstance(route, list) and len(route) == 2 and all(isinstance(item, str) for item in route):
+        return route[0]
+    return ""
+
+
+def _deepseek_harness_account_models(session: Any) -> list[str]:
+    return [model for model in _connection_models(session)
+            if _deepseek_harness_model_provider(model) != "deepseek-official"]
+
+
+async def _refresh_deepseek_harness_account_models(
+    connection: Any, session: Any, session_id: str, *, timeout: float,
+) -> Any:
+    # A cold Harness can snapshot the API-key default before its account
+    # catalogue is ready. Reselect the already-active advertised model once
+    # to request the latest complete config without changing the route.
+    current = _acp_selected_model(session)
+    config_id = str(_field(_acp_model_option(session), "id") or "")
+    setter = getattr(connection, "set_config_option", None)
+    if timeout <= 0 or not config_id or not callable(setter) or current not in _connection_models(session):
+        return session
+    try:
+        updated = await asyncio.wait_for(
+            setter(config_id=config_id, session_id=session_id, value=current),
+            timeout=min(timeout, _ACP_EFFORT_MODEL_SECONDS),
+        )
+    except Exception:
+        return session
+    if _acp_selected_model(updated) == current and _deepseek_harness_account_models(updated):
+        return updated
+    return session
 
 
 async def _select_acp_model(
     connection: Any, session: Any, session_id: str, model: str, *,
     timeout: float, provider_id: str = "", env: Mapping[str, str] | None = None,
+    config_changed: Callable[[Any], None] | None = None,
 ) -> str:
-    """Bind an explicitly requested model before any prompt, without fallback."""
+    """Bind a requested or authenticated default model before a prompt."""
 
+    current_model = _acp_selected_model(session)
+    if (
+        not model
+        and provider_id == "deepseek-harness-acp"
+        and _deepseek_harness_model_provider(current_model) == "deepseek-official"
+        and deepseek_harness_auth_source(env or {}) == "account"
+    ):
+        model = next((choice for choice in _connection_models(session)
+                      if _deepseek_harness_model_provider(choice) == "deepseek-account"), "")
     if not model:
-        return _acp_selected_model(session)
-    options = _field(session, "config_options", "configOptions") or []
-    model_option = next((option for option in options if (
-        _enum_value(_field(option, "category")).lower() == "model"
-        or str(_field(option, "id") or "").lower() in {"model", "models"}
-    )), None)
-    if _acp_selected_model(session) == model:
+        return current_model
+    model_option = _acp_model_option(session)
+    if current_model == model:
         return model
     if model_option is None:
         # The first-party Claude adapter uses this documented environment
@@ -981,6 +1047,8 @@ async def _select_acp_model(
         raise ConnectorError(
             f"ACP model selection for '{model}' failed: {public_error(exc)}"
         ) from exc
+    if config_changed is not None:
+        config_changed(selected)
     reported = _acp_selected_model(selected)
     if reported and reported != model:
         # claude-agent-acp 0.76 session-model.js exposes picker aliases while
@@ -996,6 +1064,97 @@ async def _select_acp_model(
             return reported
         raise ConnectorError("ACP Agent did not select the requested model: " + model)
     return model
+
+
+def _acp_reasoning_option(session: Any) -> Any:
+    for option in _field(session, "config_options", "configOptions") or []:
+        category = _enum_value(_field(option, "category"))
+        option_id = str(_field(option, "id") or "")
+        kind = _enum_value(_field(option, "type"))
+        if option_id and kind in {"", "select"} and (
+            category == "thought_level" or (
+                not category and option_id in {"thought_level", "reasoning_effort"}
+            )
+        ):
+            return option
+    return None
+
+
+def _acp_reasoning_efforts(option: Any) -> list[str]:
+    from ..reasoning_effort import advertised_reasoning_efforts
+
+    choices: list[str] = []
+    _append_model_choices(choices, _field(option, "options") or [], depth=0, exact=True)
+    return advertised_reasoning_efforts(choices)
+
+
+async def _preload_model_reasoning_efforts(
+    connection: Any, session: Any, session_id: str, models: Sequence[str], *, deadline: float,
+) -> dict[str, list[str]]:
+    """Discover the optional choices on the same disposable diagnostic session."""
+
+    current = _acp_selected_model(session)
+    reasoning_option = _acp_reasoning_option(session)
+    if not models:
+        return {"": _acp_reasoning_efforts(reasoning_option)}
+    efforts = {current: _acp_reasoning_efforts(reasoning_option)} if current in models else {}
+    setter = getattr(connection, "set_config_option", None)
+    if not callable(setter):
+        return efforts
+
+    clock = asyncio.get_running_loop().time
+    for model in models:
+        if model == current:
+            continue
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        option = _acp_model_option(session)
+        config_id = str(_field(option, "id") or "")
+        if not config_id:
+            break
+        selectable: list[str] = []
+        _append_model_choices(selectable, _field(option, "options") or [], depth=0, exact=True)
+        if model not in selectable:
+            continue
+        try:
+            selected = await asyncio.wait_for(
+                setter(config_id=config_id, session_id=session_id, value=model),
+                timeout=min(remaining, _ACP_EFFORT_MODEL_SECONDS),
+            )
+        except asyncio.TimeoutError:
+            # A timed-out vendor request may still be applying the previous selection.
+            break
+        except Exception:
+            # Optional metadata failure does not invalidate the model inventory.
+            continue
+        if _acp_selected_model(selected) == model:
+            efforts[model] = _acp_reasoning_efforts(_acp_reasoning_option(selected))
+            session = selected
+    return efforts
+
+
+async def _select_acp_reasoning_effort(
+    connection: Any, session: Any, session_id: str, effort: str, *, timeout: float
+) -> None:
+    option = _acp_reasoning_option(session)
+    setter = getattr(connection, "set_config_option", None)
+    if effort not in _acp_reasoning_efforts(option) or not callable(setter):
+        raise ProviderCapabilityError(
+            "The ACP Agent does not support the requested reasoning effort for this model.",
+            error_code="reasoning-effort-unsupported", capability="reasoning-effort",
+        )
+    if _field(option, "current_value", "currentValue") == effort:
+        return
+    selected = await _wait_for(
+        setter(config_id=str(_field(option, "id")), session_id=session_id, value=effort),
+        min(timeout, 30.0), "ACP reasoning effort selection",
+    )
+    if _field(_acp_reasoning_option(selected), "current_value", "currentValue") != effort:
+        raise ConnectorError("The ACP Agent did not confirm the requested reasoning effort.")
+    before, after = _acp_selected_model(session), _acp_selected_model(selected)
+    if before and after and before != after:
+        raise ConnectorError("The ACP Agent changed models while setting the reasoning effort.")
 
 
 class ACPConnector:
@@ -1055,7 +1214,10 @@ class ACPConnector:
             "ACP authenticate",
         )
 
-    async def test_connection(self) -> dict[str, Any]:
+    async def test_connection(
+        self, *, authenticate: bool = True, reasoning_for_model: str | None = None,
+        preload_model_reasoning: bool = False,
+    ) -> dict[str, Any]:
         """Perform a no-prompt ACP initialize/session handshake.
 
         This deliberately stops before ``session/prompt`` so the Settings
@@ -1065,7 +1227,14 @@ class ACPConnector:
         """
 
         async with self._run_lock:
+            require_managed_acp_login(self.provider_id, self.env)
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + self.timeout
             sdk = _load_acp_sdk()
+            deepseek_account = (
+                preload_model_reasoning and self.provider_id == "deepseek-harness-acp"
+                and deepseek_harness_auth_source(self.env or {}) == "account"
+            )
             state = _ACPClientState(
                 on_delta=None,
                 provider_id=self.provider_id,
@@ -1103,7 +1272,8 @@ class ACPConnector:
                         min(self.timeout, 30.0),
                         "ACP initialize",
                     )
-                    await self._authenticate(connection)
+                    if authenticate:
+                        await self._authenticate(connection)
                     session = await _new_session(
                         connection, cwd=str(self.cwd), mcp_servers=[],
                         meta=self.session_meta, timeout=min(self.timeout, 60.0),
@@ -1114,11 +1284,40 @@ class ACPConnector:
                     state.session_id = session_id
                     if state.policy_error is not None:
                         raise state.policy_error
-                    return {
+                    probe_deadline = min(deadline, clock() + _ACP_EFFORT_PRELOAD_SECONDS)
+                    if deepseek_account and not _deepseek_harness_account_models(session):
+                        session = await _refresh_deepseek_harness_account_models(
+                            connection, session, session_id, timeout=probe_deadline - clock(),
+                        )
+                    result = {
                         "sessionId": session_id,
                         "models": _connection_models(session),
                         "agentInfo": _wire_agent_info(initialized),
                     }
+                    if preload_model_reasoning:
+                        probe_models = (_deepseek_harness_account_models(session)
+                                        if deepseek_account else result["models"])
+                        result["modelReasoningEfforts"] = (
+                            await _preload_model_reasoning_efforts(
+                                connection, session, session_id, probe_models, deadline=probe_deadline,
+                            ) if probe_models or not result["models"] else {}
+                        )
+                    elif reasoning_for_model is not None:
+                        selected_config = session
+
+                        def update_config(changed: Any) -> None:
+                            nonlocal selected_config
+                            selected_config = changed
+
+                        result["model"] = await _select_acp_model(
+                            connection, session, session_id, reasoning_for_model,
+                            timeout=self.timeout, provider_id=self.provider_id, env=self.env,
+                            config_changed=update_config,
+                        )
+                        result["efforts"] = _acp_reasoning_efforts(
+                            _acp_reasoning_option(selected_config)
+                        )
+                    return result
             except (AuthenticationError, ConfigurationError, ConnectorError, PolicyError) as exc:
                 failure = _acp_provider_request_failure(exc, provider_id=self.provider_id)
                 if failure is not None:
@@ -1164,6 +1363,7 @@ class ACPConnector:
         """
 
         async with self._run_lock:
+            require_managed_acp_login(self.provider_id, self.env)
             sdk = _load_acp_sdk()
             state = _ACPClientState(
                 on_delta=None,
@@ -1510,22 +1710,10 @@ def _make_client(sdk: _ACPSDK, state: _ACPClientState) -> Any:
             del params
             if state.provider_id == _CURSOR_PROVIDER_ID:
                 if method == "cursor/ask_question":
-                    return {
-                        "outcome": {
-                            "outcome": "skipped",
-                            "reason": "Bread does not provide interactive answers during this automated turn.",
-                        }
-                    }
+                    return {"outcome": {"outcome": "skipped"}}
                 if method == "cursor/create_plan":
-                    return {
-                        "outcome": {
-                            # A plan is the provider's proposed reasoning, not an
-                            # effect grant. Accepting it lets Cursor continue the
-                            # user's turn; each later tool call still goes through
-                            # the task-scoped MCP and permission boundaries.
-                            "outcome": "accepted",
-                        }
-                    }
+                    # Tool calls after a proposed plan still use the active task grant.
+                    return {"outcome": {"outcome": "accepted"}}
             # An unsupported extension is not an effect grant or a protocol
             # violation. Let the agent handle the standard JSON-RPC rejection
             # and continue using the capabilities this client does implement.
@@ -1788,7 +1976,9 @@ async def _new_session(
 _NON_MCP_TOOL_KINDS = frozenset({"execute", "edit", "delete", "move"})
 
 
-def _tool_from_label(label: Any, allowed_tools: frozenset[str]) -> str | None:
+def _tool_from_label(
+    label: Any, allowed_tools: frozenset[str], *, provider_id: str = ""
+) -> str | None:
     """Map a permission request's ``name``/``title`` onto one allowed tool.
 
     Only exact, vendor-known spellings match: ``mcp__Bread__<tool>``
@@ -1805,9 +1995,14 @@ def _tool_from_label(label: Any, allowed_tools: frozenset[str]) -> str | None:
     server = BREAD_MCP_SERVER_NAME.casefold()
     for tool in allowed_tools:
         lowered = tool.casefold()
+        if provider_id == "antigravity-acp" and text.removeprefix("run ") == f"mcp_{server}_{lowered}":
+            return tool
         if text in (
             lowered,
             f"mcp__{server}__{lowered}",
+            f"run mcp__{server}__{lowered}",
+            f"mcp_{server}_{lowered}",
+            f"run mcp_{server}_{lowered}",
             f"{server}__{lowered}",
             f"{server}_{lowered}",
             f"{server}:{lowered}",
@@ -1822,7 +2017,9 @@ def _tool_from_label(label: Any, allowed_tools: frozenset[str]) -> str | None:
     return None
 
 
-def _user_mcp_server_for_permission(tool_call: Any, servers: frozenset[str]) -> str | None:
+def _user_mcp_server_for_permission(
+    tool_call: Any, servers: frozenset[str], *, provider_id: str = ""
+) -> str | None:
     """Return the user-configured MCP server a permission request names, else ``None``.
 
     Servers added in Settings > AI are the user's own grant. Their tools are
@@ -1849,12 +2046,22 @@ def _user_mcp_server_for_permission(tool_call: Any, servers: frozenset[str]) -> 
         if not text:
             continue
         for server in servers:
-            if text.startswith("mcp__%s__" % server) or text.endswith("(%s)" % server):
+            if (
+                text.startswith("mcp__%s__" % server)
+                or text.startswith("Run mcp__%s__" % server)
+                or text.startswith("mcp_%s_" % server)
+                or text.startswith("Run mcp_%s_" % server)
+                or text.endswith("(%s)" % server)
+            ):
+                return server
+            if provider_id == "antigravity-acp" and text.removeprefix("Run ").startswith(f"mcp_{server}_"):
                 return server
     return None
 
 
-def _replaylab_tool_for_permission(tool_call: Any, allowed_tools: frozenset[str]) -> str | None:
+def _replaylab_tool_for_permission(
+    tool_call: Any, allowed_tools: frozenset[str], *, provider_id: str = ""
+) -> str | None:
     """Return the allowed ReplayLab tool a permission request names, else ``None``.
 
     Two shapes are recognised.  Structured: ``rawInput.server`` +
@@ -1882,7 +2089,7 @@ def _replaylab_tool_for_permission(tool_call: Any, allowed_tools: frozenset[str]
         _field(tool_call, "name", "tool_name", "toolName"),
         _field(tool_call, "title"),
     ):
-        tool = _tool_from_label(label, allowed_tools)
+        tool = _tool_from_label(label, allowed_tools, provider_id=provider_id)
         if tool is not None:
             return tool
     return None
@@ -1900,7 +2107,7 @@ def _scoped_replaylab_permission_option(
     accepted shapes); option names are presentation and are ignored.
     """
 
-    if _replaylab_tool_for_permission(tool_call, state.allowed_tools) is None:
+    if _replaylab_tool_for_permission(tool_call, state.allowed_tools, provider_id=state.provider_id) is None:
         return None
     for wanted_kind in ("allow_once", "allow_always"):
         for option in options:
@@ -2150,7 +2357,9 @@ def _argument_names(update: Any) -> tuple[str, ...]:
     return tuple(sorted(names, key=str.casefold))
 
 
-def _safe_tool_name_from_title(update: Any, allowed_tools: frozenset[str]) -> str:
+def _safe_tool_name_from_title(
+    update: Any, allowed_tools: frozenset[str], *, provider_id: str = ""
+) -> str:
     """Recognize only exact, configured Bread MCP tool spellings (title or name).
 
     Accepts ``Bread:<tool>`` / ``Mcp(Bread:<tool>)`` plus the vendor spellings
@@ -2175,7 +2384,7 @@ def _safe_tool_name_from_title(update: Any, allowed_tools: frozenset[str]) -> st
             }:
                 return name
     for label in (_field(update, "name", "tool_name", "toolName"), title):
-        name = _tool_from_label(label, safe)
+        name = _tool_from_label(label, safe, provider_id=provider_id)
         if name:
             return name
     return ""
@@ -2308,7 +2517,9 @@ async def _handle_public_timeline_update(
         kind = _safe_tool_kind(
             _field(update, "kind"), state.tool_kinds.get(key, "other")
         )
-        target_name = _safe_tool_name_from_title(update, state.allowed_tools)
+        target_name = _safe_tool_name_from_title(
+            update, state.allowed_tools, provider_id=state.provider_id
+        )
         if not target_name:
             target_name = state.tool_targets.get(key, "")
         if target_name and status == "completed":
@@ -2491,6 +2702,7 @@ def _append_model_choices(
     *,
     depth: int,
     value_names: tuple[str, ...] = ("value", "id"),
+    exact: bool = False,
 ) -> None:
     if depth > 2 or not isinstance(choices, (list, tuple)):
         return
@@ -2502,10 +2714,15 @@ def _append_model_choices(
                 nested,
                 depth=depth + 1,
                 value_names=value_names,
+                exact=exact,
             )
         else:
             value = choice if isinstance(choice, str) else _field(choice, *value_names)
-            model = str(value or "").strip()
+            if exact and not isinstance(value, str):
+                continue
+            model = str(value or "")
+            if not exact:
+                model = model.strip()
             if model and len(model) <= 512 and model not in result:
                 result.append(model)
         if len(result) >= 200:

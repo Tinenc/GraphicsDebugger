@@ -107,6 +107,57 @@ def test_trial_compilation_uses_route_chain_and_frozen_include_closure():
         fixture.tearDown()
 
 
+def test_effect_experiment_refreshes_removed_compiler_without_changing_saved_source(monkeypatch):
+    from src import server
+    from src.effect_experiments import run
+    from src.shader_workspace.io import atomic_write_json
+
+    fixture = route_fixture.ShaderWorkspaceRouteChainTests()
+    fixture.setUp()
+    try:
+        root, _, source, old_manifest, _ = fixture._prepare_in_place_refresh("effect-removed-route")
+        original = source.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        routes = json.loads(fixture.routes_path.read_bytes())
+        for route in routes["routes"]:
+            if route["routeId"] == "test-hlsl-spirv":
+                route["routeId"] = "test-hlsl-spirv-upgraded"
+        atomic_write_json(fixture.routes_path, routes)
+        service = fixture.service()
+
+        with pytest.raises(ManifestValidationError, match="canonical source changed"):
+            service.compile_diagnostic_candidate(root, original.decode(), "0" * 64)
+        assert (root / "manifest.json").read_bytes() == old_manifest
+
+        monkeypatch.setattr(server, "_shader_workspace_service", lambda: service)
+        monkeypatch.setattr(server, "_ensure_workspace_capture_catalog_identity",
+                            lambda *a, **k: {"captureSessionId": "a" * 32})
+        monkeypatch.setattr(server, "_shader_organization_anchor_event", lambda status: 61408)
+        calls = []
+
+        def call(method, params, **kwargs):
+            calls.append(method)
+            assert params["event_id"] == 61408
+            assert Path(params["candidate"]["path"]).is_file()
+            return {"captureSessionId": "a" * 32, "eventId": 61408, "replayRestored": True,
+                    "accepted": False, "effectObservation": {"conclusive": False}}
+
+        monkeypatch.setattr(server.ipc, "call", call)
+        result = run(server, str(root), digest, [
+            {"old_text": "// user edit preserved", "new_text": "// diagnostic edit"},
+        ], observation_event_id=61408)
+        assert result["phase"] == "baseline-control"
+        assert result["toolchainRefreshed"] is True
+        assert result["applied"] is False
+        assert source.read_bytes() == original
+        assert calls == ["compare_shader_organization_candidates"]
+        archived, = (root / "toolchain-history").glob("*/manifest.json")
+        assert archived.read_bytes() == old_manifest
+        assert service.status(root)["latestCompiled"] is None
+    finally:
+        fixture.tearDown()
+
+
 @pytest.mark.parametrize("unsupported", [False, True])
 def test_host_trial_compares_original_without_publication_gate(trial_workspace, monkeypatch, unsupported):
     from src import server

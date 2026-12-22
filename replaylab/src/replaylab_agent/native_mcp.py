@@ -106,6 +106,8 @@ def build_native_mcp_route(
     # Every task can record its Agent completion review, including ordinary
     # questions without a capture, Skill root, or external integration.
     effects = frozenset(str(value).strip() for value in allowed_effects if str(value).strip())
+    # Read-only is the absence of write effects in the task proxy.
+    effects = effects - {"read-only"}
     if roots:
         # Use the same available-Skill view as the proxy. Missing optional
         # roots remain diagnostics rather than preventing an AI conversation.

@@ -189,10 +189,15 @@ def test_real_glslang_preprocess_and_compile_keep_hlsl_mode(tmp_path):
 
 
 @pytest.mark.skipif(os.name!='nt',reason='D3DCompiler runs on a Windows replay host')
-def test_native_dxbc_preprocess_uses_the_pinned_dll():
-    dll=BRIDGE.parents[1]/'x64/Development/d3dcompiler_47.dll'
+def test_native_dxbc_preprocess_uses_the_pinned_dll(tmp_path, monkeypatch):
+    dll=BRIDGE.parents[1]/'x64/BreadDevelopment/replaylab/tools/d3dcompiler_47.dll'
+    if not dll.is_file():dll=BRIDGE.parents[1]/'x64/Development/d3dcompiler_47.dll'
     if not dll.is_file():dll=BRIDGE.parents[1]/'x64/Development/replaylab/tools/d3dcompiler_47.dll'
     if not dll.is_file():pytest.skip('D3DCompiler DLL is not installed')
+    directory = tmp_path / '研究'
+    directory.mkdir()
+    monkeypatch.chdir(directory)
     source='#define Value(x) ((x)*0.25)\nfloat4 main():SV_Target0{return Value(2);}'
     text=bound._d3d_preprocess(str(dll),source,'input.hlsl')
+    assert '研究' in text.splitlines()[0]
     assert 'Value(' not in text and '0.25' in text

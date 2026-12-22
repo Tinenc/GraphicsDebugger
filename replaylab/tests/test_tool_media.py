@@ -525,3 +525,29 @@ def test_the_effective_protocol_follows_the_api_option() -> None:
     off = Profile(id="a", preset="anthropic", model="m", api_key_env="K",
                   options={"image_input": False})
     assert not _wants_native_input(off, "image_input", _effective_protocol(off))
+
+
+def test_pasted_operation_and_explicit_api_use_the_same_media_surface_as_the_model():
+    from replaylab_agent.deep_engine import _effective_protocol, _wants_native_input
+    from replaylab_agent.profiles import Profile
+
+    profile = Profile(id="g", preset="openai", model="m", base_url="https://gateway.invalid/v1/chat/completions/")
+    assert _effective_protocol(profile) == "openai-chat"
+    assert not _wants_native_input(profile, "image_input", _effective_protocol(profile))
+    profile.options["api"] = "responses"
+    assert _effective_protocol(profile) == "openai-responses"
+
+    profile = Profile(id="g", preset="custom-openai", model="m", base_url="https://gateway.invalid/v1/responses")
+    assert _effective_protocol(profile) == "openai-responses"
+    assert _wants_native_input(profile, "image_input", _effective_protocol(profile))
+    profile.options["api"] = "chat"
+    assert _effective_protocol(profile) == "openai-chat"
+
+
+def test_image_opt_out_also_excludes_native_tool_images_but_preserves_documents():
+    media = collect_media(_Result(_image(), _resource()))
+    for protocol in ("openai-responses", "anthropic-messages"):
+        blocks = build_tool_result("two results", media, protocol, image_input=False)
+        assert len(blocks) == 2
+        assert "image input is disabled" in blocks[0]["text"]
+        assert blocks[1]["type"] in {"file", "document"}

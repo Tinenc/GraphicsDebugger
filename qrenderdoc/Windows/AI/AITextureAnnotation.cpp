@@ -457,7 +457,7 @@ private:
 AITextureAnnotation::AITextureAnnotation(const QImage &image, const QString &title,
                                          const QJsonObject &context, Accept accept,
                                          std::function<void()> close, QWidget *parent)
-    : QWidget(parent)
+    : QWidget(parent), m_Context(context), m_Accept(std::move(accept)), m_Close(std::move(close))
 {
   // i18n-ignore: stable QObject identifier used by native UI tests.
   setObjectName(QLatin1String("aiTextureAnnotation"));
@@ -541,9 +541,9 @@ AITextureAnnotation::AITextureAnnotation(const QImage &image, const QString &tit
   tools->addWidget(fit);
   connect(fit, &QToolButton::clicked, this, [this]() { m_Canvas->fit(); });
   m_Hint = new QLabel(
-      tr("Mark the object or color region, then add it to the conversation and describe "
-         "your question. Refer to marks by color. Only the marked image is shown in chat; "
-         "the clean original is also sent to AI. Wheel to zoom; "
+      tr("Draw your marks, then send a question to attach them automatically. Refer to marks "
+         "by color. Chat shows the marked image and also sends the clean original to AI. "
+         "Wheel to zoom; "
          "middle-drag to pan. Up to 64 marks."),
       this);
   m_Hint->setWordWrap(true);
@@ -598,21 +598,32 @@ AITextureAnnotation::AITextureAnnotation(const QImage &image, const QString &tit
   connect(undo, &QPushButton::clicked, this, [this]() { m_Canvas->restore(true); });
   connect(redo, &QPushButton::clicked, this, [this]() { m_Canvas->restore(false); });
   connect(clear, &QPushButton::clicked, this, [this]() { m_Canvas->clear(); });
-  connect(cancel, &QPushButton::clicked, this, [close]() { close(); });
-  connect(add, &QPushButton::clicked, this, [this, context, accept, close]() {
-    QJsonObject metadata = context;
-    QJsonObject annotation = metadata.value(QLatin1String("annotation")).toObject();
-    annotation[QLatin1String("strokes")] = m_Canvas->strokes();
-    metadata[QLatin1String("annotation")] = annotation;
-    if(accept(m_Canvas->image, m_Canvas->annotated(), metadata))
-      close();
-  });
+  connect(cancel, &QPushButton::clicked, this, [this]() { m_Close(); });
+  connect(add, &QPushButton::clicked, this, [this]() { CommitMarks(); });
   QShortcut *undoKey = new QShortcut(QKeySequence::Undo, this);
   undoKey->setContext(Qt::WidgetWithChildrenShortcut);
   connect(undoKey, &QShortcut::activated, undo, &QPushButton::click);
   QShortcut *redoKey = new QShortcut(QKeySequence::Redo, this);
   redoKey->setContext(Qt::WidgetWithChildrenShortcut);
   connect(redoKey, &QShortcut::activated, redo, &QPushButton::click);
+}
+
+bool AITextureAnnotation::CommitMarks()
+{
+  QJsonObject metadata = m_Context;
+  QJsonObject annotation = metadata.value(QLatin1String("annotation")).toObject();
+  const QString strokesKey = QLatin1String("strokes");
+  const QJsonArray strokes = m_Canvas->strokes();
+  if(strokes.isEmpty() && annotation.value(strokesKey).toArray().isEmpty())
+    return true;
+
+  annotation[strokesKey] = strokes;
+  metadata[QLatin1String("annotation")] = annotation;
+  if(!m_Accept(m_Canvas->image, strokes.isEmpty() ? QImage() : m_Canvas->annotated(), metadata))
+    return false;
+
+  m_Close();
+  return true;
 }
 
 void AITextureAnnotation::SetImageViewRect(const QRectF &globalImageRect)

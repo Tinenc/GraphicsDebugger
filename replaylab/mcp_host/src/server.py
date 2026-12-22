@@ -33677,7 +33677,13 @@ def capture_mesh_uv_evidence(event_id: int, stage: str='vs-in', channel: str='',
 @mcp.tool()
 def publish_visual_reply(title: str, cards: list[VisualReplyCard],
                          effect_exclusions: list[EffectDrawExclusion] | None = None) -> str:
-    """Attach a compact interactive visual explanation to this chat answer.
+    """Attach 1..6 interactive visual cards to this chat answer. For captured effect
+    calculations, publish comparisons, a connected diagram and actual Shader
+    implementation together. Use type='code' or diagram nodes[].codeBlocks with
+    workspacePath, expectedSourceSha256 and exact startLine/endLine from the
+    finalized Shader in the current capture. Example code and node calculation
+    text are explanatory only. For repairs, republish the entire bundle and
+    review presentation.shaderImplementationCodeCount and shaderCodeGaps.
 
     Publish one final bundle of 1..6 focused cards for this answer. A new
     publication replaces its previous viewer, so revisions must include the
@@ -33808,6 +33814,7 @@ def publish_visual_reply(title: str, cards: list[VisualReplyCard],
         from .visual_replies import neighbouring_composite_draws, publish
         context=json.loads(get_current_renderdoc_context())
         store = current_task_report_store()
+        requires_capture_source = store.enabled and store.task_review_state().get("effectExplanationRequired") is True
 
         def effect_neighbours(event_id):
             rows = ipc.call('get_draw_calls', dict(include_children=True, only_actions=True,
@@ -33865,9 +33872,24 @@ def publish_visual_reply(title: str, cards: list[VisualReplyCard],
                                     [block for node in card.nodes for block in node.codeBlocks]
                                     if card.type == 'diagram' else [])}
         organized = {}
+        roots = []
+        for workspace in sorted(workspaces):
+            root, status = _workspace_file_context(str(workspace))
+            if requires_capture_source:
+                # Revalidate the managed workspace against this replay before locking its source.
+                # The catalog check may call the Bridge and does not modify Shader source.
+                try:
+                    bound_context = _workspace_active_capture_context(str(root), status=status)
+                    if _active_capture_transport_identity(bound_context) != _active_capture_transport_identity(context):
+                        raise ValueError("Shader belongs to a different capture session")
+                except (ValueError, RuntimeError, OSError) as error:
+                    raise ValueError(
+                        f"Cannot bind Shader implementation to the current effect capture: {error}. "
+                        "Inspect the producing EID and prepare or reuse its bound Shader workspace."
+                    ) from error
+            roots.append(root)
         with ExitStack() as transactions:
-            for workspace in sorted(workspaces):
-                root, _ = _workspace_file_context(str(workspace))
+            for root in roots:
                 transactions.enter_context(WorkspaceSourceTransactionLease(root))
                 transactions.enter_context(source_observation_transaction(root))
                 try:

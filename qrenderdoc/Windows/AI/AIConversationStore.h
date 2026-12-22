@@ -27,19 +27,18 @@
 #include <QByteArray>
 #include <QString>
 
-// Stores an opaque conversation payload outside the capture. Each backing file is keyed by the
-// normalised absolute path of its RDC, so captures never share conversation history.
+// Stores an opaque conversation payload for a single RDC or for the shared global history.
 class AIConversationStore
 {
 public:
   static constexpr int MaximumPayloadBytes = 64 * 1024 * 1024;
 
-  // A missing backing file is a successful load with an empty payload. Empty capture paths and
-  // malformed/corrupt files fail and populate error when it is supplied.
+  // An empty capture path refers to the global history. A missing backing file is a successful
+  // load with an empty payload. Malformed/corrupt files fail and populate error when supplied.
   static bool Load(const QString &capturePath, QByteArray *payload, QString *error = 0);
   static bool Save(const QString &capturePath, const QByteArray &payload, QString *error = 0);
 
-  // Exposed for diagnostics and tests. Both return an empty string for an empty capture path.
+  // Normalizing an empty capture path returns the empty key for global history.
   static QString NormalizedCapturePath(const QString &capturePath);
   static QString StoragePathForCapture(const QString &capturePath);
 };
