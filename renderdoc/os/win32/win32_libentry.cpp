@@ -79,8 +79,6 @@ static DWORD WINAPI CaptureTriggerThread(LPVOID)
 
     Sleep(120);
   }
-
-  return 0;
 }
 
 static BOOL add_hooks()
