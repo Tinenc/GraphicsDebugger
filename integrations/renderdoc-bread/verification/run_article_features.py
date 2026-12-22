@@ -50,11 +50,16 @@ else:
     compiler = new_compiler(compiler='msvc')
     objects = compiler.compile([str(fixture)], output_dir=str(root), include_dirs=[str(repo)],
         extra_postargs=['/EHsc', '/std:c++14', '/MD', '/utf-8'])
-    executable = root / 'article_capture.exe'
+    # Only our freshly built fixture runs here. The branch selects graphics
+    # capture by application basename, so a generic test name gets no device.
+    executable = root / 'Endfield.exe'
     compiler.link_executable(objects, str(executable.with_suffix('')),
         libraries=['d3d11', 'd3dcompiler', 'dxguid'], target_lang='c++')
     capture_result = subprocess.run([str(executable), str(app.parent/'TinecmaTool.dll'), str(root/'article')],
-        capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        cwd=root, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+    if capture_result.returncode:
+        raise RuntimeError("D3D11 fixture failed (%d): %s" % (
+            capture_result.returncode, capture_result.stderr.decode('utf-8', errors='replace')))
     captures = list(root.glob('*.rdc'))
     assert len(captures) == 1, capture_result.stdout
     capture = captures[0]

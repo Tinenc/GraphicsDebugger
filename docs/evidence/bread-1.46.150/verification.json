@@ -34,8 +34,10 @@
     "shaderRollback": true,
     "meshExport": true,
     "captureHashUnchanged": true,
-    "fixtureSource": "DF generated test captures",
-    "standaloneCapture": "EndFrameCapture failed on both original 1.44 and updated 1.46"
+    "fixtureSource": "Endfield build, generated locally",
+    "standaloneCapture": "passed",
+    "uiCaptureSha256": "9ebb799d6902b6dc8e10ab09edb03b705f0f934e066020e384300f7d3ed4aa18",
+    "baseline": "The original generic fixture name failed on 1.44 and 1.46. The same sample with the branch test basename passed on both."
   },
   "d3d12": {
     "api": "GraphicsAPI.D3D12",
@@ -46,7 +48,8 @@
   "frozenMcp": {
     "apis": [
       "D3D11",
-      "D3D12"
+      "D3D12",
+      "Vulkan"
     ],
     "enumeratedToolsPerApi": 271,
     "smokePassed": true
@@ -55,5 +58,28 @@
     "Live in-game capture per target",
     "Online model provider login",
     "Full feature coverage of each game"
-  ]
+  ],
+  "vulkan": {
+    "workload": "Headless vkCmdFillBuffer",
+    "expectedWord": "0x1234abcd",
+    "layer": "Explicit test manifest, verified Endfield DLL path",
+    "runs": [
+      {
+        "api": "GraphicsAPI.Vulkan",
+        "eventId": 3,
+        "verifiedBytes": 256,
+        "captureSha256": "513d227d057590ae184f537aeb29a118bac7ecf73e95212b567e68400b3c7bc4",
+        "captureUnchanged": true,
+        "guiExit": 0
+      },
+      {
+        "api": "GraphicsAPI.Vulkan",
+        "eventId": 3,
+        "verifiedBytes": 256,
+        "captureSha256": "2acbb9759c6ab70657f3c552cb7721f8c9a9893f5765a2a6059973f4714716ce",
+        "captureUnchanged": true,
+        "guiExit": 0
+      }
+    ]
+  }
 }

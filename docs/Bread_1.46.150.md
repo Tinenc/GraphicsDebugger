@@ -16,8 +16,16 @@
 
 用构建环境的 Python 运行 `integrations/renderdoc-bread/verification/run_article_features.py --app x64/BreadDevelopment/qTinecmaTool.exe --output <仓库外的结果路径>`，默认尝试在独立配置下生成 D3D11 样本。也可追加 `--fixture <article_capture.rdc 路径>` 使用另一构建从本测试生成的样本，检查圈选、事件绑定和 Mesh/UV 视图。同目录有用于验证回放、常量与 Shader 回滚及冻结 MCP 的脚本。请将测试抓帧和本机账号文件留在仓库之外。
 
-## 本次验证范围
+## Endfield 抓帧回归
 
-[验证记录](evidence/bread-1.46.150/verification.json)列出版本、构建文件哈希、专项测试计数及 D3D11 和 D3D12 回放结果。D3D11 使用自建三角形样本，D3D12 使用同一份已有抓帧。MCP 校验覆盖工具枚举、连接和当前抓帧状态。未逐个调用所有工具，未测试各游戏内实时抓帧及在线模型登录。
+本分支按应用程序文件名选择抓帧路径。原测试使用通用名称，独立 D3D11 设备没有进入抓帧状态，最后才报告 `EndFrameCapture failed`。同一份自建三角形程序按分支约定命名后，在原版 1.44 和本次 1.46 上均抓帧成功。脚本只运行在独立临时目录中新编译的测试程序，无需安装或启动游戏。
 
-本分支原 1.44 和新 1.46 DLL 在独立三角形程序中均返回 `EndFrameCapture failed`。本次 D3D11 回放和界面测试使用 DF 构建生成的测试样本，未验证 Endfield 新建抓帧成功。
+主要回归使用 Vulkan。在仓库根目录用构建环境的 Python 运行以下命令。
+
+```powershell
+python integrations/renderdoc-bread/verification/run_vulkan_smoke.py --app x64/BreadDevelopment/qTinecmaTool.exe --output "$env:TEMP/endfield-vulkan.json"
+```
+
+脚本为子进程生成唯一名称的显式层清单，按绝对路径核对实际加载的 DLL，并隔离冲突的隐式抓帧层及叠加层。默认通过 `VK_LAYER_PATH` 查找清单。管理员环境的 Vulkan 加载器可能忽略该变量。此时可在信任本地构建的前提下添加 `--temporary-registration`，脚本会在 HKLM 的 Vulkan ExplicitLayers 下短暂注册唯一的测试清单，样本退出时撤销，不改动已有隐式层。该测试不验证系统默认选择的层或游戏启动流程。
+
+[验证记录](evidence/bread-1.46.150/verification.json)包含两轮 Vulkan 独立抓帧。每轮使用 `vkCmdFillBuffer` 写入 64 个 `0x1234abcd`，由独立的 qTinecmaTool 实例打开本轮生成的文件，在对应事件之后比对 256 字节，并确认抓帧文件哈希不变。D3D11 使用本分支新生成的样本完成 50 项界面检查、常量与 Shader 回滚及网格导出。D3D12 使用已有抓帧验证回放。MCP 检查覆盖工具枚举、连接及抓帧状态。未逐一调用所有工具，未验证游戏内实时抓帧和在线模型登录。

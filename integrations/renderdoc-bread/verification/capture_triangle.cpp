@@ -60,6 +60,8 @@ float4 PS(VOut i):SV_TARGET { return Tint * float4(i.uv,abs(i.normal.z),1); }
     check(device->CreateTexture2D(&td,nullptr,&target)); check(device->CreateRenderTargetView(target.Get(),nullptr,&rtv));
     const char *name="BreadVerificationColor"; target->SetPrivateData(WKPDID_D3DDebugObjectName, (UINT)strlen(name), name);
     api->StartFrameCapture(device.Get(), nullptr);
+    if(!api->IsFrameCapturing())
+      throw std::runtime_error("D3D11 capture did not start. Check the fixture basename and DLL.");
     auto rtvPtr=rtv.Get(); ctx->OMSetRenderTargets(1,&rtvPtr,nullptr);
     float clear[]={.03f,.04f,.06f,1}; ctx->ClearRenderTargetView(rtv.Get(),clear);
     D3D11_VIEWPORT vp={0,0,256,256,0,1}; ctx->RSSetViewports(1,&vp);
