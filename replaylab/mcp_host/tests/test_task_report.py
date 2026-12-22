@@ -16,6 +16,15 @@ from src.task_report import (
 )
 
 
+def test_json_tool_error_inside_a_single_mcp_text_block_is_counted(tmp_path):
+    store = TaskReportStore("wrapped-error", tmp_path)
+    store.record_result("run_shader_effect_experiment",
+                        ['{"error": "Unknown compiler route", "type": "ToolchainRoutingError"}'])
+    _, state = read_task_report_sidecars(tmp_path, "wrapped-error")
+    assert state["toolStats"]["run_shader_effect_experiment"]["errors"] == 1
+    assert state["toolFacts"][-1]["outcome"] == "error"
+
+
 def test_telemetry_persists_facts_without_a_report_or_gate(tmp_path) -> None:
     store = TaskReportStore("task-1", tmp_path, conversation_id="conversation-1")
     store.record_result("inspect_event", {"eventId": 11384, "path": str(tmp_path / "capture.rdc")})

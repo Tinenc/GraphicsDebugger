@@ -184,7 +184,8 @@ async def test_subscription_checks_claude_account_before_handshake(
         return claude_auth._status("authenticated" if logged_in else "unauthenticated")
 
     class Adapter:
-        async def test_connection(self):
+        async def test_connection(self, *, preload_model_reasoning=False):
+            assert preload_model_reasoning
             calls.append("handshake")
             return {"sessionId": "session-test", "models": []}
 
@@ -208,7 +209,8 @@ async def test_valid_claude_account_does_not_hide_failed_handshake(profile, tmp_
         return claude_auth._status("authenticated")
 
     class Adapter:
-        async def test_connection(self):
+        async def test_connection(self, *, preload_model_reasoning=False):
+            assert preload_model_reasoning
             raise ConnectorError("test handshake rejected")
 
     monkeypatch.setattr(subscription, "check_claude_auth_status", account)

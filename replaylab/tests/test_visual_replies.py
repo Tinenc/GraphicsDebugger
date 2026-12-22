@@ -7,6 +7,7 @@ from PIL import Image
 import pytest
 
 from replaylab_agent.agent_report import TaskReportStore
+from src.code_excerpts import presentation_excerpt
 from src.visual_replies import Card, canonical_mesh, obj_mesh, publish
 
 
@@ -98,6 +99,37 @@ def test_nodes_keep_independent_verified_code_and_inline_explanations(tmp_path):
     with pytest.raises(ValueError,match='not both'):
         Card.model_validate(dict(type='diagram',title='Flow',nodes=[dict(id='a',text='A',codeBlocks=[
             dict(block(1),sourceRanges=[dict(startLine=1,endLine=1)],exampleCode='float x;')])]))
+
+
+def test_shader_implementation_count_requires_exact_source_in_the_current_reply(tmp_path):
+    source = '// Blend\nfloat mask = 0.5;\n// Explanatory comment\nfloat weight = mask * 2;'
+    sha = hashlib.sha256(source.encode()).hexdigest()
+    workspace = str(tmp_path / 'shader')
+
+    def read(block):
+        excerpt = presentation_excerpt(source, block.startLine, block.endLine,
+                                       ranges=block.sourceRanges, example=block.exampleCode,
+                                       mappings=block.codeMappings)
+        return dict(excerpt, sha256=sha, workspacePath=workspace)
+
+    options = dict(capture_image=lambda _: None, capture_mesh=lambda _: None,
+                   authorize_file=Path, root=tmp_path / 'visuals', read_code=read)
+    block = dict(workspacePath=workspace, expectedSourceSha256=sha, startLine=2, endLine=2)
+    example = dict(block, exampleCode='float renamed = 0.5;', codeMappings=[dict(displayLine=1, sourceLine=2)])
+    stale = dict(block, expectedSourceSha256='b' * 64)
+    comments = dict(block, startLine=1, endLine=1)
+    source_ranges = dict(block, sourceRanges=[dict(startLine=2, endLine=2), dict(startLine=4, endLine=4)])
+
+    diagram = dict(type='diagram', title='Flow', nodes=[dict(
+        id='shade', text='Blend', calculation='weight = input * 2;', codeBlocks=[example, stale, comments])])
+    standalone = dict(type='code', title='Finalized Shader source', **source_ranges)
+    summary = publish('Effect', [diagram], {}, **options)['presentation']
+    assert summary['cards'][0]['nodes'][0]['codeBlockCount'] == 3
+    assert summary['shaderImplementationCodeCount'] == 0
+
+    diagram['nodes'][0]['codeBlocks'].append(block)
+    summary = publish('Effect', [diagram, standalone], {}, **options)['presentation']
+    assert summary['shaderImplementationCodeCount'] == 2
 
 
 def test_paired_mesh_uv_keeps_context_detail_and_both_selections(tmp_path):

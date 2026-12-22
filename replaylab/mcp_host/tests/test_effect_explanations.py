@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 from src import server
+from src.code_excerpts import presentation_excerpt
 from src.effect_experiments import edited_source, verified_comparison
 from src.effect_experiments import baseline_control_scope
 
@@ -20,6 +21,17 @@ def test_local_control_never_accepts_a_failed_target_region_or_unstable_repeat()
     assert not baseline_control_scope(control,[.4,.7,.6,.99])
 from src.visual_replies import publish, _json
 from test_shader_numeric_validation import FakeBridge, validation, descriptor, native_blob, packed
+
+
+_LAYER_SOURCE = 'float layer = weight;'
+_LAYER_SOURCE_SHA = hashlib.sha256(_LAYER_SOURCE.encode()).hexdigest()
+
+
+def _read_layer_source(block):
+    excerpt = presentation_excerpt(_LAYER_SOURCE, block.startLine, block.endLine,
+                                   ranges=block.sourceRanges, example=block.exampleCode,
+                                   mappings=block.codeMappings)
+    return dict(excerpt, sha256=_LAYER_SOURCE_SHA, workspacePath=block.workspacePath)
 
 
 def test_paired_effect_exports_its_own_bytes_without_another_replay(tmp_path):
@@ -287,7 +299,7 @@ def test_effect_appearance_replays_and_exports_the_corrected_present(tmp_path, m
                     effectObservation=dict(eventId=91, conclusive=True, images=images, metrics=[
                         dict(byteExact=False, accepted=False, output=dict(resourceId=41, capturedPresent=True))]))
 
-    service = NS(_workspace_root=Path, _load_manifest=lambda _: None, status=lambda _: status,
+    service = NS(status=lambda _: status,
                  compile_diagnostic_candidate=lambda *args: dict(compiled=True, baseline={}, comparisonParams={},
                                                                  candidateBlobPath="candidate", rawSha256=digest))
     monkeypatch.setattr(server, "ipc", NS(call=ipc_call))
@@ -417,7 +429,7 @@ def test_layer_comparisons_share_final_output_and_keep_intermediate_scope_explic
     anchor['links'] = [dict(label='Another layer', url='rdoc://event/32'),
                        dict(label='Output', url='rdoc://event/90')]
     options = dict(capture_image=lambda _: None, capture_mesh=lambda _: None, authorize_file=Path,
-                   root=tmp_path / 'visuals', read_code=lambda spec: dict(text='float alpha = mask;', workspacePath=spec.workspacePath))
+                   root=tmp_path / 'visuals', read_code=_read_layer_source)
     context = {'capture': {'captureSessionId': 'session'}}
     criteria = [dict(requirement='Explain the marked layers', status='satisfied', evidence='Compared the marked region')]
 
@@ -432,7 +444,7 @@ def test_layer_comparisons_share_final_output_and_keep_intermediate_scope_explic
         dict(id='b', text='Second layer', eventId=32, image={'path': str(after)})], edges=[['a', 'b']])
     with pytest.raises(ValueError, match='missing organized Shader code'):
         review([anchor, diagram])
-    diagram['nodes'][0]['codeBlocks'] = [dict(workspacePath=str(tmp_path / 'shader'), expectedSourceSha256='b' * 64)]
+    diagram['nodes'][0]['codeBlocks'] = [dict(workspacePath=str(tmp_path / 'shader'), expectedSourceSha256=_LAYER_SOURCE_SHA)]
     review([anchor, diagram])
     assert store.task_review_state()['fresh']
 
@@ -471,14 +483,14 @@ def test_marked_composite_audit_covers_unlinked_neighbours_and_bound_texture(tmp
 
     pairs = [pair(eid, color) for eid, color in ((30, 'blue'), (40, 'red'), (20, 'green'))]
     nodes = [dict(id=f'layer{eid}', text=f'Draw {eid}', eventId=eid, image={'eventId': eid},
-                  codeBlocks=[dict(workspacePath=str(tmp_path / f'shader-{eid}'), expectedSourceSha256='b'*64)])
+                  codeBlocks=[dict(workspacePath=str(tmp_path / f'shader-{eid}'), expectedSourceSha256=_LAYER_SOURCE_SHA)])
              for eid in (20, 30, 40)]
     graph = dict(type='diagram', title='Composite', nodes=[*nodes,
                  dict(id='final', text='Composite', image=dict(eventId=90, attachmentKind='present'))],
                  edges=[[node['id'], 'final'] for node in nodes])
     options = dict(root=tmp_path/'visuals', authorize_file=Path, capture_mesh=lambda _: None,
                    capture_image=lambda source, **_: dict(path=str(before), resourceId='280'),
-                   read_code=lambda block: dict(text='float a = 1;', workspacePath=block.workspacePath),
+                   read_code=_read_layer_source,
                    effect_neighbours=lambda eid: neighbouring_composite_draws(actions, eid),
                    effect_inputs=lambda eid: ['280'] if eid == 20 else [])
     store = TaskReportStore('full-effect', tmp_path/'tasks')
@@ -549,7 +561,7 @@ def test_verified_calculation_diagram_cannot_complete_with_missing_shader_code(t
     context = {"capture": {"captureSessionId": "session"}}
     options = dict(capture_image=lambda _: None, capture_mesh=lambda _: None,
                    authorize_file=Path, root=tmp_path / "visuals",
-                   read_code=lambda block: dict(text="float layer = weight;", workspacePath=block.workspacePath))
+                   read_code=_read_layer_source)
     store = TaskReportStore("visual-code", tmp_path / "tasks")
     store.begin_task_review("a" * 64)
     criteria = [dict(requirement="Explain the rain layers", status="satisfied", evidence="Reviewed the result")]
@@ -562,9 +574,13 @@ def test_verified_calculation_diagram_cannot_complete_with_missing_shader_code(t
     assert [gap["eventId"] for gap in publish_for_review()] == [21, 22]
     with pytest.raises(ValueError, match="missing organized Shader code"):
         store.record_task_review("complete", criteria, [], [], visual_review="Images are visible")
+    node = cards[-1]["nodes"][0]
+    node["codeBlocks"] = [dict(workspacePath=str(workspaces[0]), expectedSourceSha256=_LAYER_SOURCE_SHA,
+                               exampleCode="float layer = simplifiedWeight;")]
+    assert [gap["eventId"] for gap in publish_for_review()] == [21, 22]
+    node["codeBlocks"] = []
     for index, workspace in enumerate(workspaces):
-        cards[-1]["nodes"][0].setdefault("codeBlocks", []).append(
-            dict(workspacePath=str(workspace), expectedSourceSha256="b" * 64, startLine=1, endLine=1))
+        node["codeBlocks"].append(dict(workspacePath=str(workspace), expectedSourceSha256=_LAYER_SOURCE_SHA))
         assert [gap["eventId"] for gap in publish_for_review()] == [21, 22][index + 1:]
     store.record_task_review("complete", criteria, [], [], visual_review="All tested shaders have excerpts")
     assert store.task_review_state()["fresh"]

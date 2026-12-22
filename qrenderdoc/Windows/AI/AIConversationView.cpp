@@ -35,8 +35,10 @@
 #include <QCryptographicHash>
 #include <QCursor>
 #include <QDateTime>
+#include <QDebug>
 #include <QDesktopWidget>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
@@ -81,6 +83,33 @@ namespace
 const int ViewportAnchorContextChars = 192;
 const int ViewportAnchorCompleteBlockChars = 512;
 const int LiveTextRevealIntervalMs = 33;
+const int ActivityHistoryPageSize = 96;
+const int EarlierActivityPreviewSize = 8;
+const int RecentMessagesWithFullActivityPage = 8;
+const int MessagesPerPage = 8;
+const int MaximumMessagesPerPage = 12;
+
+QVector<int> transcriptPageOffsets(const QVector<AIChatMessage> &messages)
+{
+  QVector<int> offsets{0};
+  for(int index = 1; index < messages.size(); ++index)
+  {
+    const int pageSize = index - offsets.constLast();
+    // Keep a normal question and answer together. The hard limit also covers old histories
+    // with long runs of assistant or system entries and no user turn boundaries.
+    if(pageSize >= MaximumMessagesPerPage ||
+       (pageSize >= MessagesPerPage && messages[index].role == QLatin1String("user")))
+      offsets.push_back(index);
+  }
+  offsets.push_back(messages.size());
+  return offsets;
+}
+
+int transcriptPageForMessage(const QVector<int> &offsets, int messageIndex)
+{
+  return int(std::upper_bound(offsets.cbegin(), offsets.cend(), messageIndex) - offsets.cbegin()) -
+         1;
+}
 
 // Only accepts the simple tag/class selectors emitted by this file. Model text has already
 // passed safeMarkdown (which escapes raw HTML). Resolve our stylesheet once, rather than asking
@@ -102,7 +131,7 @@ QString inlineTranscriptStyles(const QString &html)
 
   QVector<Rule> rules;
   const QString css = html.mid(start + 7, end - start - 7);
-  const QRegularExpression selectorPattern(
+  static const QRegularExpression selectorPattern(
       QLatin1String("^(?:[a-z][a-z0-9]*)?(?:\\.[a-z][a-z0-9-]*)*$"));
   int position = 0;
   while(position < css.size())
@@ -134,10 +163,13 @@ QString inlineTranscriptStyles(const QString &html)
   });
 
   const QString body = html.left(start) + html.mid(end + 8);
-  const QRegularExpression tagPattern(
+  static const QRegularExpression tagPattern(
       QLatin1String("<([a-z][a-z0-9]*)(?:[^<>\"']|\"[^\"]*\"|'[^']*')*>"));
-  const QRegularExpression classPattern(QLatin1String("\\sclass=\"([^\"]*)\""));
-  const QRegularExpression stylePattern(QLatin1String("\\sstyle=\"([^\"]*)\""));
+  static const QRegularExpression classPattern(QLatin1String("\\sclass=\"([^\"]*)\""));
+  static const QRegularExpression stylePattern(QLatin1String("\\sstyle=\"([^\"]*)\""));
+  // Generated HTML repeats the same tag and classes across messages. Resolve each
+  // combination once for this stylesheet, then apply per-element inline styles.
+  QHash<QPair<QString, QString>, QString> resolvedStyles;
   QString result;
   result.reserve(body.size() * 2);
   position = 0;
@@ -148,23 +180,28 @@ QString inlineTranscriptStyles(const QString &html)
     result += body.mid(position, tag.capturedStart() - position);
     QString element = tag.captured();
     const auto classAttribute = classPattern.match(element);
-    const QStringList classes = classAttribute.captured(1).split(QLatin1Char(' '),
-                                                                QString::SkipEmptyParts);
-    QString declarations;
-    for(const Rule &rule : rules)
+    const auto selector = qMakePair(tag.captured(1), classAttribute.captured(1));
+    auto resolved = resolvedStyles.constFind(selector);
+    if(resolved == resolvedStyles.constEnd())
     {
-      if(!rule.tag.isEmpty() && rule.tag != tag.captured(1))
-        continue;
-      bool matches = true;
-      for(const QString &className : rule.classes)
-        matches &= classes.contains(className);
-      if(matches)
-        declarations += rule.declarations;
+      const QStringList classes = selector.second.split(QLatin1Char(' '), QString::SkipEmptyParts);
+      QString declarations;
+      for(const Rule &rule : rules)
+      {
+        if(!rule.tag.isEmpty() && rule.tag != selector.first)
+          continue;
+        bool matches = true;
+        for(const QString &className : rule.classes)
+          matches &= classes.contains(className);
+        if(matches)
+          declarations += rule.declarations;
+      }
+      resolved = resolvedStyles.insert(selector, declarations.toHtmlEscaped());
     }
     element.remove(classPattern);
     const auto inlineStyle = stylePattern.match(element);
     // Existing inline declarations already are HTML-escaped and have highest specificity.
-    const QString style = declarations.toHtmlEscaped() + inlineStyle.captured(1);
+    const QString style = resolved.value() + inlineStyle.captured(1);
     element.remove(stylePattern);
     if(!style.isEmpty())
     {
@@ -219,7 +256,7 @@ bool canKeepTranscriptDocument(const QVector<AIChatMessage> &current,
        oldMessage.timestampMs != newMessage.timestampMs ||
        oldMessage.finishedTimestampMs != newMessage.finishedTimestampMs ||
        oldMessage.activityExpanded != newMessage.activityExpanded ||
-       oldMessage.visuals != newMessage.visuals ||
+       oldMessage.visuals != newMessage.visuals || oldMessage.artifacts != newMessage.artifacts ||
        oldMessage.attachments.size() != newMessage.attachments.size() ||
        oldMessage.activity.size() != newMessage.activity.size())
       return false;
@@ -557,6 +594,23 @@ bool markdownTableRule(const QStringList &cells, int columns)
 // linear for the bounded transcript sizes used by AIAssistant.
 QString safeMarkdown(QString text)
 {
+  QElapsedTimer mdClock;
+  mdClock.start();
+  struct MarkdownTimer
+  {
+    QElapsedTimer &clock;
+    int inputChars;
+    ~MarkdownTimer()
+    {
+      const qint64 elapsed = clock.elapsed();
+      if(elapsed > 60)
+      {
+        qWarning().noquote() << QStringLiteral(
+            "bread-ai: safeMarkdown %1 ms (%2 chars)").arg(elapsed).arg(inputChars);
+      }
+    }
+  } mdTimer{mdClock, text.size()};
+
   text.replace(lit("\r\n"), lit("\n"));
   text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
   const QStringList lines = text.split(QLatin1Char('\n'), QString::KeepEmptyParts);
@@ -1104,7 +1158,7 @@ QString renderLiveActivityDetail(const AIChatMessage &message, const AIActivityI
 QString renderActivityGroup(const AIChatMessage &message, qint64 finishedMs, qint64 nowMs,
                             QHash<QString, QString> *liveTextAnchors,
                             QHash<QString, QPair<qint64, QString>> *elapsedAnchors = NULL,
-                            int maxActivities = 96)
+                            int maxActivities = ActivityHistoryPageSize)
 {
   if(message.activity.isEmpty())
     return QString();
@@ -1848,7 +1902,23 @@ static QColor blendedColor(const QColor &from, const QColor &to, int toPercent)
 
 static QString boundedTurnPreview(const QString &text, int maxCharacters)
 {
-  QString preview = text.simplified();
+  QString preview;
+  preview.reserve(qMin(text.size(), maxCharacters + 2));
+  bool needSpace = false;
+  for(QChar character : text)
+  {
+    if(character.isSpace())
+    {
+      needSpace = !preview.isEmpty();
+      continue;
+    }
+    if(needSpace)
+      preview += QLatin1Char(' ');
+    needSpace = false;
+    preview += character;
+    if(preview.size() > maxCharacters)
+      break;
+  }
   if(preview.size() <= maxCharacters)
     return preview;
 
@@ -2457,6 +2527,26 @@ AIConversationView::AIConversationView(QWidget *parent) : QWidget(parent)
   m_ScrollToLatest->hide();
   connect(m_ScrollToLatest, &QToolButton::clicked, this, [this]() { scrollToLatest(); });
 
+  QHBoxLayout *pageControls = new QHBoxLayout;
+  pageControls->addStretch();
+  m_PreviousPage = new QToolButton(browserContainer);
+  m_PreviousPage->setText(QCoreApplication::translate("AIConversationView", "Previous page"));
+  m_PreviousPage->setAccessibleName(m_PreviousPage->text());
+  m_PreviousPage->setAutoRaise(true);
+  connect(m_PreviousPage, &QToolButton::clicked, this, [this]() { showPage(m_Page - 1); });
+  pageControls->addWidget(m_PreviousPage);
+  m_PageIndicator = new QLabel(browserContainer);
+  pageControls->addWidget(m_PageIndicator);
+  m_NextPage = new QToolButton(browserContainer);
+  m_NextPage->setText(QCoreApplication::translate("AIConversationView", "Next page"));
+  m_NextPage->setAccessibleName(m_NextPage->text());
+  m_NextPage->setAutoRaise(true);
+  connect(m_NextPage, &QToolButton::clicked, this, [this]() { showPage(m_Page + 1); });
+  pageControls->addWidget(m_NextPage);
+  pageControls->addStretch();
+  browserLayout->addLayout(pageControls, 1, 0);
+  updatePageControls();
+
   QScrollBar *scroll = m_Browser->verticalScrollBar();
   connect(scroll, &QScrollBar::valueChanged, this, [this](int) { updateVisualReplies(); });
   // valueChanged is also emitted when QTextDocument's lazy layout changes and clamps the scroll
@@ -2604,11 +2694,55 @@ void AIConversationView::advanceElapsedText()
 
 void AIConversationView::setMessages(const QVector<AIChatMessage> &messages)
 {
+  QElapsedTimer setMessagesClock;
+  setMessagesClock.start();
+  struct SetMessagesTimer
+  {
+    QElapsedTimer &clock;
+    int messageCount;
+    ~SetMessagesTimer()
+    {
+      const qint64 elapsed = clock.elapsed();
+      if(elapsed > 120)
+      {
+        qWarning().noquote() << QStringLiteral(
+            "bread-ai: setMessages %1 ms (%2 messages)").arg(elapsed).arg(messageCount);
+      }
+    }
+  } setMessagesTimer{setMessagesClock, messages.size()};
+
+  const int oldFirst = m_PageOffsets[m_Page];
+  const QVector<AIChatMessage> previousPage =
+      m_Messages.mid(oldFirst, m_PageOffsets[m_Page + 1] - oldFirst);
+  const QString oldConversationKey = m_Messages.isEmpty() ? QString() : m_Messages.constFirst().id;
+  const QString newConversationKey = messages.isEmpty() ? QString() : messages.constFirst().id;
+  const bool conversationChanged = oldConversationKey != newConversationKey;
+  QVector<int> offsets = transcriptPageOffsets(messages);
+  int page = offsets.size() - 2;
+  if(!conversationChanged && !m_FollowTail && !previousPage.isEmpty())
+  {
+    // Keep the page being read even when a new tail page appears during a background update.
+    for(int index = 0; index < messages.size(); ++index)
+    {
+      if(messages[index].id == previousPage.constFirst().id)
+      {
+        page = transcriptPageForMessage(offsets, index);
+        break;
+      }
+    }
+  }
+  const int first = offsets[page];
+  const int end = offsets[page + 1];
+  const bool keepDocument =
+      !conversationChanged && canKeepTranscriptDocument(previousPage, messages.mid(first, end - first));
+
   QHash<QString, QString> oldLiveTargets;
   QHash<QString, quint64> oldLiveRevisions;
   QHash<QString, int> oldLiveVisible;
-  for(const AIChatMessage &message : m_Messages)
+  bool hadLive = false;
+  for(const AIChatMessage &message : previousPage)
   {
+    hadLive |= isLiveState(message.state) && message.timestampMs > 0;
     for(const AIActivityItem &activity : message.activity)
     {
       if(!activity.liveText)
@@ -2620,38 +2754,38 @@ void AIConversationView::setMessages(const QVector<AIChatMessage> &messages)
     }
   }
 
-  bool hadLive = false;
-  for(const AIChatMessage &message : m_Messages)
-    hadLive |= isLiveState(message.state) && message.timestampMs > 0;
-  const QString oldConversationKey =
-      m_Messages.isEmpty() ? QString() : m_Messages.constFirst().id;
-  const QString newConversationKey = messages.isEmpty() ? QString() : messages.constFirst().id;
-  const bool conversationChanged = oldConversationKey != newConversationKey;
-  const bool keepDocument =
-      !conversationChanged && canKeepTranscriptDocument(m_Messages, messages);
+  m_PageOffsets = std::move(offsets);
+  m_Page = page;
   if(conversationChanged)
   {
     ++m_UserInteractionGeneration;
     ++m_TailResetGeneration;
     m_FollowTail = true;
     m_PreservedScrollValue = 0;
+    m_MessageToReveal.clear();
     clearViewportAnchor();
     m_RenderPendingWhileDetached = false;
     m_RenderPendingForSelection = false;
     updateTailControl();
   }
   m_Messages = messages;
-  for(AIChatMessage &message : m_Messages)
+  updatePageControls();
+  if(isVisible())
+    refreshTurnRail();
+
+  bool hasLive = false;
+  for(int index = first; index < end; ++index)
   {
+    AIChatMessage &message = m_Messages[index];
+    hasLive |= isLiveState(message.state) && message.timestampMs > 0;
     for(AIActivityItem &activity : message.activity)
     {
       if(!activity.liveText)
         continue;
       const QString key = liveTextKey(message, activity);
-      if(conversationChanged)
+      if(conversationChanged || !m_MessageAnchors.contains(message.id))
       {
-        // Switching conversations materializes existing history immediately. Later extensions to
-        // the same live stream are coalesced into one insertion per display frame.
+        // A newly displayed message starts with all text received while it was off the page.
         activity.visibleDetailChars = -1;
         continue;
       }
@@ -2702,13 +2836,11 @@ void AIConversationView::setMessages(const QVector<AIChatMessage> &messages)
     return;
   }
 
-  bool hasLive = false;
-  for(const AIChatMessage &message : m_Messages)
-    hasLive |= isLiveState(message.state) && message.timestampMs > 0;
-  if(!conversationChanged && !m_FollowTail && !hadLive && !hasLive)
+  const bool latestPage = m_Page + 2 == m_PageOffsets.size();
+  if(latestPage && !conversationChanged && !m_FollowTail && !hadLive && !hasLive)
   {
-    // Static history can remain materialized while the user reads it. A live update, including the
-    // live-to-terminal transition, always renders through the viewport-anchor preservation path.
+    // On the latest page, leave settled history in place while the user reads above the tail.
+    // An older page already ignores changes outside its own range and can refresh its own edits.
     m_RenderPendingWhileDetached = true;
     updateTailControl();
     updateLiveTextTimer();
@@ -2723,6 +2855,10 @@ void AIConversationView::clear()
   ++m_RenderGeneration;
   ++m_TailResetGeneration;
   m_Messages.clear();
+  m_PageOffsets = {0, 0};
+  m_Page = 0;
+  m_MessageToReveal.clear();
+  updatePageControls();
   m_MessageAnchors.clear();
   m_LiveTextAnchors.clear();
   m_LiveTextCursors.clear();
@@ -2734,6 +2870,7 @@ void AIConversationView::clear()
   ++m_UserInteractionGeneration;
   m_PreservedScrollValue = 0;
   clearViewportAnchor();
+  m_RenderPendingWhileHidden = false;
   m_RenderPendingWhileDetached = false;
   m_RenderPendingForSelection = false;
   if(m_TurnRail)
@@ -2752,9 +2889,15 @@ void AIConversationView::clear()
 
 void AIConversationView::updateLiveTextTimer()
 {
+  if(!m_LiveTextTimer || !isVisible())
+    return;
+
   bool pending = false;
-  for(const AIChatMessage &message : m_Messages)
+  for(int index = m_PageOffsets[m_Page]; index < m_PageOffsets[m_Page + 1]; ++index)
   {
+    const AIChatMessage &message = m_Messages.at(index);
+    if(!m_MessageAnchors.contains(message.id))
+      continue;
     for(const AIActivityItem &activity : message.activity)
     {
       if(activity.liveText && activity.visibleDetailChars >= 0 &&
@@ -2768,8 +2911,6 @@ void AIConversationView::updateLiveTextTimer()
       break;
   }
 
-  if(!m_LiveTextTimer)
-    return;
   if(pending && !m_LiveTextTimer->isActive())
     m_LiveTextTimer->start();
   else if(!pending && m_LiveTextTimer->isActive())
@@ -2779,13 +2920,25 @@ void AIConversationView::updateLiveTextTimer()
 void AIConversationView::advanceLiveText()
 {
   bool needsRender = false;
-  for(AIChatMessage &message : m_Messages)
+  for(int messageIndex = m_PageOffsets[m_Page]; messageIndex < m_PageOffsets[m_Page + 1];
+      ++messageIndex)
   {
-    for(AIActivityItem &activity : message.activity)
+    AIChatMessage &message = m_Messages[messageIndex];
+    if(!m_MessageAnchors.contains(message.id))
+      continue;
+    const int firstVisibleActivity = message.activity.size() - activityHistoryLimit(messageIndex);
+    for(int activityIndex = 0; activityIndex < message.activity.size(); ++activityIndex)
     {
+      AIActivityItem &activity = message.activity[activityIndex];
       if(!activity.liveText || activity.visibleDetailChars < 0 ||
          activity.visibleDetailChars >= activity.detail.size())
         continue;
+      if(!message.activityExpanded || activityIndex < firstVisibleActivity)
+      {
+        // This row has no document cursor until the group or an earlier page is opened.
+        activity.visibleDetailChars = -1;
+        continue;
+      }
 
       // Display the complete received suffix in one edit. The provider already streams bounded
       // text fragments; animating those again one grapheme at a time both delayed visible progress
@@ -2798,7 +2951,7 @@ void AIConversationView::advanceLiveText()
       {
         cursor.value().cursor.insertText(suffix, cursor.value().format);
       }
-      else if(message.activityExpanded)
+      else
       {
         // A structural render may have replaced the QTextDocument between timer ticks. Rebuild its
         // stable tail cursor before advancing this visible stream.
@@ -2874,9 +3027,55 @@ void AIConversationView::scrollToMessage(const QString &messageId)
   const QString anchor = m_MessageAnchors.value(messageId);
   if(!anchor.isEmpty())
   {
+    if(m_AdjustingScroll)
+    {
+      // The post-layout callback owns scroll positioning for the new document.
+      m_MessageToReveal = messageId;
+      m_FollowTail = false;
+      return;
+    }
     m_Browser->scrollToAnchor(anchor);
     updateFollowTailFromUser();
+    return;
   }
+  for(int index = 0; index < m_Messages.size(); ++index)
+  {
+    if(m_Messages.at(index).id == messageId)
+    {
+      showPage(transcriptPageForMessage(m_PageOffsets, index), messageId);
+      return;
+    }
+  }
+}
+
+void AIConversationView::showPage(int page, const QString &messageId)
+{
+  if(page < 0 || page >= m_PageOffsets.size() - 1 || m_Messages.isEmpty())
+    return;
+
+  ++m_UserInteractionGeneration;
+  ++m_TailResetGeneration;
+  m_Page = page;
+  m_FollowTail = false;
+  m_SelectingText = false;
+  m_PreservedScrollValue = 0;
+  clearViewportAnchor();
+  m_MessageToReveal = messageId.isEmpty() ? m_Messages.at(m_PageOffsets[page]).id : messageId;
+  updatePageControls();
+  render();
+}
+
+void AIConversationView::updatePageControls()
+{
+  const int pages = m_PageOffsets.size() - 1;
+  m_PreviousPage->setVisible(pages > 1);
+  m_NextPage->setVisible(pages > 1);
+  m_PageIndicator->setVisible(pages > 1);
+  m_PreviousPage->setEnabled(m_Page > 0);
+  m_NextPage->setEnabled(m_Page + 1 < pages);
+  if(pages > 1)
+    m_PageIndicator->setText(
+        QCoreApplication::translate("AIConversationView", "Page %1 of %2").arg(m_Page + 1).arg(pages));
 }
 
 void AIConversationView::followSubmittedTurn()
@@ -2905,11 +3104,16 @@ void AIConversationView::followSubmittedTurn()
 void AIConversationView::scrollToLatest()
 {
   QScrollBar *bar = m_Browser ? m_Browser->verticalScrollBar() : NULL;
+  const int latestPage = m_PageOffsets.size() - 2;
+  const bool pageChanged = m_Page != latestPage;
+  m_Page = latestPage;
+  m_MessageToReveal.clear();
   m_FollowTail = true;
   clearViewportAnchor();
-  if(m_RenderPendingForSelection)
+  if(pageChanged || m_RenderPendingForSelection)
   {
     m_RenderPendingForSelection = false;
+    updatePageControls();
     updateTailControl();
     render(false);
     return;
@@ -2948,7 +3152,9 @@ void AIConversationView::updateTailControl()
     return;
   QScrollBar *bar = m_Browser ? m_Browser->verticalScrollBar() : NULL;
   const bool canScroll = bar && bar->maximum() > bar->minimum();
-  m_ScrollToLatest->setVisible(!m_FollowTail && (canScroll || m_RenderPendingWhileDetached));
+  const bool olderPage = m_Page + 2 < m_PageOffsets.size();
+  m_ScrollToLatest->setVisible(olderPage ||
+                               (!m_FollowTail && (canScroll || m_RenderPendingWhileDetached)));
   if(m_ScrollToLatest->isVisible())
     m_ScrollToLatest->raise();
 }
@@ -2974,7 +3180,7 @@ void AIConversationView::updateFollowTailFromUser()
   if(!bar)
     return;
 
-  m_FollowTail = bar->maximum() - bar->value() <= 2;
+  m_FollowTail = m_Page + 2 == m_PageOffsets.size() && bar->maximum() - bar->value() <= 2;
   if(m_FollowTail)
   {
     clearViewportAnchor();
@@ -3343,6 +3549,29 @@ void AIConversationView::changeEvent(QEvent *event)
   }
 }
 
+void AIConversationView::hideEvent(QHideEvent *event)
+{
+  if(m_LiveTextTimer)
+    m_LiveTextTimer->stop();
+  if(m_ElapsedTimer)
+    m_ElapsedTimer->stop();
+  QWidget::hideEvent(event);
+}
+
+void AIConversationView::showEvent(QShowEvent *event)
+{
+  QWidget::showEvent(event);
+  refreshTurnRail();
+  if(m_RenderPendingWhileHidden)
+  {
+    render();
+    return;
+  }
+  updateLiveTextTimer();
+  if(m_ElapsedTimer && !m_ElapsedCursors.isEmpty())
+    m_ElapsedTimer->start();
+}
+
 bool AIConversationView::eventFilter(QObject *watched, QEvent *event)
 {
   if(event && m_Browser && watched == m_Browser->viewport() &&
@@ -3433,13 +3662,37 @@ bool AIConversationView::eventFilter(QObject *watched, QEvent *event)
   return QWidget::eventFilter(watched, event);
 }
 
+int AIConversationView::activityHistoryLimit(int messageIndex) const
+{
+  const AIChatMessage &message = m_Messages[messageIndex];
+  // Qt lays out all expanded activity tables whenever the transcript changes. Use the existing
+  // paging link for older completed turns so their expanded details do not dominate live updates.
+  const bool earlierCompleted =
+      m_Messages.size() - messageIndex > RecentMessagesWithFullActivityPage &&
+      message.state == QLatin1String("completed");
+  return m_ActivityHistoryLimits.value(
+      message.id, earlierCompleted ? EarlierActivityPreviewSize : ActivityHistoryPageSize);
+}
+
 void AIConversationView::activateLink(const QUrl &url)
 {
   if(url.scheme() == QLatin1String("replaylab-activity") && url.host() == QLatin1String("more"))
   {
     const QString id = QUrl::fromPercentEncoding(url.path().mid(1).toUtf8());
-    m_ActivityHistoryLimits[id] = m_ActivityHistoryLimits.value(id, 96) + 96;
-    render();
+    for(int i = 0; i < m_Messages.size(); ++i)
+    {
+      const AIChatMessage &message = m_Messages[i];
+      if(message.id != id)
+        continue;
+      const int displayed = activityHistoryLimit(i);
+      const int remaining = message.activity.size() - displayed;
+      if(remaining > 0)
+      {
+        m_ActivityHistoryLimits[id] = displayed + qMin(remaining, ActivityHistoryPageSize);
+        render();
+      }
+      break;
+    }
     return;
   }
   if(url.scheme().compare(lit("replaylab-message"), Qt::CaseInsensitive) == 0)
@@ -3499,27 +3752,8 @@ void AIConversationView::activateLink(const QUrl &url)
     m_LinkHandler(target);
 }
 
-void AIConversationView::render(bool preserveScroll)
+void AIConversationView::refreshTurnRail()
 {
-  if(!m_Browser || !m_TurnRail)
-    return;
-  m_RenderPendingWhileDetached = false;
-  m_RenderPendingForSelection = false;
-  if(!preserveScroll)
-  {
-    m_FollowTail = true;
-    clearViewportAnchor();
-  }
-  else if(!m_FollowTail)
-  {
-    // Capture the first visible text cursor before setHtml replaces the document. Its text context
-    // and viewport offset survive content inserted above the user's reading position.
-    captureViewportAnchor();
-  }
-
-  m_MessageAnchors.clear();
-  m_LiveTextAnchors.clear();
-  m_ElapsedAnchors.clear();
   QVector<AITurnRailWidget::Turn> turns;
   QHash<QString, QString> assistantTextByTask;
   for(const AIChatMessage &message : m_Messages)
@@ -3531,8 +3765,6 @@ void AIConversationView::render(bool preserveScroll)
   for(int i = 0; i < m_Messages.size(); ++i)
   {
     const AIChatMessage &message = m_Messages[i];
-    const QString anchor = lit("replaylab-turn-") + QString::number(i);
-    m_MessageAnchors[message.id] = anchor;
     if(message.role == lit("user"))
     {
       AITurnRailWidget::Turn turn;
@@ -3572,6 +3804,50 @@ void AIConversationView::render(bool preserveScroll)
     }
   }
   m_TurnRail->setTurns(turns);
+}
+
+void AIConversationView::render(bool preserveScroll)
+{
+  if(!m_Browser || !m_TurnRail)
+    return;
+  if(!preserveScroll)
+  {
+    m_FollowTail = true;
+    clearViewportAnchor();
+  }
+  if(!isVisible())
+  {
+    // The message model stays current in setMessages. Only lay it out once the panel is visible.
+    m_RenderPendingWhileHidden = true;
+    return;
+  }
+  m_RenderPendingWhileHidden = false;
+  // Segment timing: the transcript path is expensive for reasons that are not
+  // obvious from the call graph, so measure each stage separately and log the
+  // breakdown when the total crosses the budget.
+  QElapsedTimer renderClock;
+  renderClock.start();
+  qint64 stageAnchors = 0;
+  qint64 stageCss = 0;
+  qint64 stageMessages = 0;
+  m_RenderPendingWhileDetached = false;
+  m_RenderPendingForSelection = false;
+  if(preserveScroll && !m_FollowTail && m_MessageToReveal.isEmpty())
+  {
+    // Capture the first visible text cursor before setHtml replaces the document. Its text context
+    // and viewport offset survive content inserted above the user's reading position.
+    captureViewportAnchor();
+  }
+
+  m_MessageAnchors.clear();
+  m_LiveTextAnchors.clear();
+  m_ElapsedAnchors.clear();
+  const int first = m_PageOffsets[m_Page];
+  const int end = m_PageOffsets[m_Page + 1];
+  for(int index = first; index < end; ++index)
+    m_MessageAnchors[m_Messages.at(index).id] =
+        lit("replaylab-turn-") + QString::number(index);    // i18n-ignore: Internal message anchor.
+  stageAnchors = renderClock.elapsed();
 
   const QPalette colors = palette();
   const bool darkTheme = colors.color(QPalette::Base).lightness() <
@@ -3754,10 +4030,11 @@ void AIConversationView::render(bool preserveScroll)
       lit(";}blockquote{border-left:3px solid ") + border +    // i18n-ignore: transcript CSS declarations
       // i18n-ignore: Transcript CSS declarations and closing HTML contain no user-visible text.
       lit(";padding-left:8px;margin:2px 0 2px 4px;}</style></head><body>");
+  stageCss = renderClock.elapsed() - stageAnchors;
 
   QVector<QPair<QString, QString>> bubbleAnchors;
   QVector<QPair<QString, QString>> cardAnchors;
-  for(int messageIndex = 0; messageIndex < m_Messages.size(); ++messageIndex)
+  for(int messageIndex = first; messageIndex < end; ++messageIndex)
   {
     const AIChatMessage &message = m_Messages[messageIndex];
     const QStringList visualIdentities = AIVisualReply::visibleIdentities(message.visuals);
@@ -3802,7 +4079,7 @@ void AIConversationView::render(bool preserveScroll)
                                       ? message.finishedTimestampMs
                                       : assistantFinishedByTask.value(message.taskId, 0);
         html += renderActivityGroup(message, finishedMs, nowMs, &m_LiveTextAnchors,
-                                    &m_ElapsedAnchors, m_ActivityHistoryLimits.value(message.id, 96));
+                                    &m_ElapsedAnchors, activityHistoryLimit(messageIndex));
       }
     }
     // i18n-ignore: Message role is a backend protocol identifier used only for routing.
@@ -3853,7 +4130,7 @@ void AIConversationView::render(bool preserveScroll)
                                     ? message.finishedTimestampMs
                                     : assistantFinishedByTask.value(message.taskId, 0);
       html += renderActivityGroup(message, finishedMs, nowMs, &m_LiveTextAnchors,
-                                  &m_ElapsedAnchors, m_ActivityHistoryLimits.value(message.id, 96));
+                                  &m_ElapsedAnchors, activityHistoryLimit(messageIndex));
     }
 
     if(!message.provisionalText.isEmpty())
@@ -3886,10 +4163,15 @@ void AIConversationView::render(bool preserveScroll)
     }
   }
   html += lit("</body></html>");
+  stageMessages = renderClock.elapsed() - stageAnchors - stageCss;
 
   const int generation = ++m_RenderGeneration;
   const quint64 userInteractionGeneration = m_UserInteractionGeneration;
-  document->setHtml(inlineTranscriptStyles(html));
+  const qint64 inlineStart = renderClock.elapsed();
+  const QString inlined = inlineTranscriptStyles(html);
+  const qint64 setStart = renderClock.elapsed();
+  document->setHtml(inlined);
+  const qint64 setupStart = renderClock.elapsed();
   m_AdjustingScroll = true;
   m_LiveTextCursors.clear();
   m_ElapsedCursors.clear();
@@ -3921,16 +4203,36 @@ void AIConversationView::render(bool preserveScroll)
   updateLiveTextTimer();
   static_cast<AIRoundedTextBrowser *>(m_Browser)->setBubbleAnchors(bubbleAnchors);
   static_cast<AIRoundedTextBrowser *>(m_Browser)->setCardAnchors(cardAnchors);
+  const qint64 renderMs = renderClock.elapsed();
+  if(renderMs > 300)
+  {
+    qWarning().noquote() << QStringLiteral(
+        "bread-ai: render %1 ms = anchors %2 + css %3 + msgs %4 + inline %5 + setHtml %6"
+        " + setup %7 (%8 of %9 messages, %10 HTML chars)")
+        .arg(renderMs).arg(stageAnchors).arg(stageCss).arg(stageMessages)
+        .arg(setStart - inlineStart).arg(setupStart - setStart).arg(renderMs - setupStart)
+        .arg(end - first).arg(m_Messages.size()).arg(html.size());
+  }
   QTimer::singleShot(0, this, [this, generation, userInteractionGeneration]() {
     if(generation != m_RenderGeneration)
       return;
     if(userInteractionGeneration != m_UserInteractionGeneration)
     {
+      m_MessageToReveal.clear();
       m_AdjustingScroll = false;
       updateTailControl();
       return;
     }
-    if(m_FollowTail)
+    if(!m_MessageToReveal.isEmpty())
+    {
+      const QString anchor = m_MessageAnchors.value(m_MessageToReveal);
+      m_MessageToReveal.clear();
+      if(!anchor.isEmpty())
+        m_Browser->scrollToAnchor(anchor);
+      m_PreservedScrollValue = m_Browser->verticalScrollBar()->value();
+      captureViewportAnchor();
+    }
+    else if(m_FollowTail)
       scrollToLatest();
     else
       restoreViewportAnchor();

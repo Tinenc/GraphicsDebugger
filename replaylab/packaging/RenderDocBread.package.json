@@ -8,7 +8,7 @@
   "versioning": {
     "scheme": "renderdoc-extension/v1",
     "upstreamHeader": "renderdoc/api/replay/version.h",
-    "extensionRevision": 141,
+    "extensionRevision": 150,
     "revisionPolicy": "monotonic",
     "displayPrefix": "v"
   },

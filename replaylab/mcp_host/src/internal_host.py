@@ -18,6 +18,7 @@ import asyncio
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
+import errno
 import hashlib
 import hmac
 import json
@@ -204,14 +205,19 @@ def live_owners(root: Path) -> list[int]:
     return sorted(set(result))
 
 
-def _port_is_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            probe.bind(("127.0.0.1", int(port)))
-        except OSError:
-            return False
-    return True
+def _loopback_listener(port: int) -> socket.socket:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # SO_REUSEADDR can allow multiple listeners on Windows. This private
+        # endpoint must remain exclusively owned by the serving process.
+        option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+        listener.setsockopt(socket.SOL_SOCKET, option, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+    except OSError:
+        listener.close()
+        raise
+    return listener
 
 
 def _state_port(root: Path) -> int | None:
@@ -223,7 +229,7 @@ def _state_port(root: Path) -> int | None:
     return port if 1024 <= port <= 65535 else None
 
 
-def choose_port(root: Path, requested: int | None = None) -> int:
+def _configured_port(requested: int | None) -> int | None:
     configured = requested
     if configured is None:
         raw = str(os.environ.get("REPLAYLAB_INTERNAL_PORT", "") or "").strip()
@@ -233,14 +239,27 @@ def choose_port(root: Path, requested: int | None = None) -> int:
         if not 1024 <= int(configured) <= 65535:
             raise ValueError("Bread internal port must be between 1024 and 65535")
         return int(configured)
+    return None
+
+
+def _bind_loopback(root: Path, requested: int | None = None) -> socket.socket:
+    configured = _configured_port(requested)
+    if configured is not None:
+        return _loopback_listener(configured)
     previous = _state_port(root)
     candidates = ([previous] if previous is not None else []) + list(
         range(DEFAULT_PORT, DEFAULT_PORT + MAX_PORT_SCAN)
     )
     for candidate in dict.fromkeys(candidates):
-        if _port_is_free(candidate):
-            return int(candidate)
-    raise RuntimeError("no free Bread internal loopback port is available")
+        try:
+            return _loopback_listener(candidate)
+        except OSError as exc:
+            # Windows reserves entire ranges that fail to bind with WSAEACCES.
+            if exc.errno not in (errno.EADDRINUSE, errno.EACCES,
+                                 getattr(errno, "WSAEACCES", errno.EACCES)):
+                raise
+    # Let the OS choose a usable port and keep the socket through startup.
+    return _loopback_listener(0)
 
 
 def health(port: int, timeout: float = 0.75) -> dict[str, Any] | None:
@@ -382,7 +401,7 @@ def _self_command(arguments: Sequence[str]) -> list[str]:
     ]
 
 
-def _spawn_detached(arguments: Sequence[str]) -> None:
+def _spawn_detached(arguments: Sequence[str]) -> subprocess.Popen:
     child_environment = os.environ.copy()
     if getattr(sys, "frozen", False):
         # `serve` outlives this short-lived `ensure` process. A same-executable
@@ -404,7 +423,7 @@ def _spawn_detached(arguments: Sequence[str]) -> None:
             int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
             | int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
         )
-    subprocess.Popen(
+    return subprocess.Popen(
         list(arguments),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -419,51 +438,47 @@ def _spawn_detached(arguments: Sequence[str]) -> None:
 
 def ensure(root: Path, owner_pid: int, port: int | None = None) -> dict[str, Any]:
     with _ensure_lock(root):
-        selected_port = port if port is not None else _state_port(root)
-        current = health(selected_port) if selected_port else None
-        if current is not None:
-            instance = _validate_generation(root, int(selected_port), current)
-            register_owner(root, owner_pid)
-            return {
-                "service": SERVICE_NAME,
-                "version": SERVICE_VERSION,
-                "hostStateProtocolVersion": INTERNAL_HOST_STATE_PROTOCOL_VERSION,
-                "hostInstanceId": instance,
-                "started": False,
-                "port": int(selected_port),
-                "endpoint": "http://127.0.0.1:%d/replaylab/internal"
-                % int(selected_port),
-            }
+        selected_port = _state_port(root)
+        current = health(selected_port) if selected_port is not None else None
+        child = None
+        if current is None and (
+            selected_port is None or _fresh_state(root, selected_port) is None
+        ):
+            arguments = ["serve", "--runtime-dir", str(root)]
+            configured = _configured_port(port)
+            if configured is not None:
+                arguments.extend(("--port", str(configured)))
+            child = _spawn_detached(_self_command(arguments))
 
-        selected_port = choose_port(root, port)
-        _spawn_detached(
-            _self_command(
-                [
-                    "serve",
-                    "--runtime-dir",
-                    str(root),
-                    "--port",
-                    str(selected_port),
-                ]
-            )
-        )
         deadline = time.monotonic() + HOST_STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
-            current = health(selected_port)
-            if current is not None:
+            if current is not None and selected_port is not None:
                 instance = _validate_generation(root, selected_port, current)
+                if port is not None and selected_port != port:
+                    raise RuntimeError("Bread internal Host is already running on another port")
                 register_owner(root, owner_pid)
                 return {
                     "service": SERVICE_NAME,
                     "version": SERVICE_VERSION,
                     "hostStateProtocolVersion": INTERNAL_HOST_STATE_PROTOCOL_VERSION,
                     "hostInstanceId": instance,
-                    "started": True,
+                    "started": child is not None,
                     "port": selected_port,
                     "endpoint": "http://127.0.0.1:%d/replaylab/internal"
                     % selected_port,
                 }
+            if child is not None and child.poll() is not None:
+                raise RuntimeError("Bread internal Host exited during startup (exit %d)"
+                                   % child.returncode)
             time.sleep(0.1)
+            # The serving child may fall back to an OS-assigned port. Read its
+            # published endpoint before probing and validating its generation.
+            selected_port = _state_port(root)
+            current = (
+                health(selected_port)
+                if selected_port is not None and _fresh_state(root, selected_port) is not None
+                else None
+            )
     raise RuntimeError(
         "Bread internal Host did not become healthy within %d seconds"
         % int(HOST_STARTUP_TIMEOUT_SECONDS)
@@ -1036,14 +1051,13 @@ class _OwnerShaderSessionRefresh:
             self._consume(pending)
 
 
-def _serve(root: Path, port: int) -> int:
+def _serve(root: Path, listener: socket.socket) -> int:
     import uvicorn
     from starlette.requests import Request as StarletteRequest
     from starlette.responses import JSONResponse
     from starlette.routing import Route, Router
 
-    if not 1024 <= int(port) <= 65535:
-        raise ValueError("Bread internal port must be between 1024 and 65535")
+    port = listener.getsockname()[1]
     _secure_directory(root)
     paths = _paths(root)
     token = _write_generation_token(root)
@@ -1279,9 +1293,8 @@ def _serve(root: Path, port: int) -> int:
     )
     server = uvicorn.Server(config)
     server_box["server"] = server
-    publish_state()
     try:
-        server.run()
+        server.run(sockets=[listener])
     finally:
         server.should_exit = True
         shader_session_refresh.close()
@@ -1341,7 +1354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else runtime_root()
     )
     if arguments.command == "serve":
-        return _serve(root, choose_port(root, arguments.port))
+        with _bind_loopback(root, arguments.port) as listener:
+            return _serve(root, listener)
     if arguments.command == "ensure":
         if not arguments.owner_pid:
             raise SystemExit("ensure requires --owner-pid")

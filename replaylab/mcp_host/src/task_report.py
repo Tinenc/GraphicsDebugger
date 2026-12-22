@@ -236,6 +236,11 @@ def tool_fact(
     name: str, result: Any, *, failed: bool = False, elapsed_ms: float | None = None,
 ) -> dict[str, Any]:
     parsed = _parsed_result(result)
+    # A Host tool wrapped for MCP can return a single JSON text block.
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], str):
+        text_receipt = _parsed_result(parsed[0])
+        if isinstance(text_receipt, Mapping):
+            parsed = text_receipt
     if isinstance(parsed, Mapping) and (
         parsed.get("error") or parsed.get("isError") is True or parsed.get("ok") is False
     ):
@@ -448,7 +453,9 @@ class TaskReportStore:
             from .unity_restoration_requirements import annotate_transferred_shader_reviews
             return annotate_transferred_shader_reviews(review_state(self._shader_review_targets), self._task_completion or {})
 
-    def begin_task_review(self, request_fingerprint: str, *, marked_render_target: bool = False) -> dict[str, Any]:
+    def begin_task_review(self, request_fingerprint: str, *, marked_render_target: bool = False,
+                          effect_explanation: bool = False,
+                          visual_explanation: bool = False) -> dict[str, Any]:
         """Start a fresh execution scope internally, never as an Agent tool."""
         if not self.enabled:
             raise ValueError("Task self-review requires an active task ledger")
@@ -463,6 +470,10 @@ class TaskReportStore:
                 "identities": [], "occurrences": [], "review": None}
             if marked_render_target:
                 self._task_completion["markedRenderTarget"] = True
+            if effect_explanation:
+                self._task_completion["effectExplanationRequired"] = True
+            elif visual_explanation:
+                self._task_completion["visualExplanationRequired"] = True
             # Only a new begin in this execution opts into the full-source read
             # gate. Historical restoration/registration remains unaffected.
             for target in self._shader_review_targets.values():
@@ -491,6 +502,13 @@ class TaskReportStore:
             state = self._require_task_review_scope()
             try:
                 if verdict == "complete":
+                    if (not state.get("visualPublication") and
+                            (visual_review or visual_checks is not None or reviewed_answer is not None)):
+                        raise ValueError(
+                            "The visual review has no published reply in this task. Publish the visual "
+                            "bundle with publish_visual_reply, verify its receipt, then review it. If "
+                            "publication is unavailable, report that limit and link any verified local "
+                            "deliverable in the user-facing reply.")
                     from .unity_restoration_requirements import refresh as refresh_unity_restorations
                     refresh_unity_restorations(state)
                     # Managed restoration receipts are diagnostics, not authority
@@ -687,12 +705,19 @@ class TaskReportStore:
             return False
         with self._lock, _task_state_lock(self.event_root, self.task_id):
             self._hydrate()
+            state = self._require_task_review_scope() if self._task_completion else {}
+            if presentation is not None and (
+                state.get("effectExplanationRequired") or state.get("visualExplanationRequired")
+            ):
+                previous_id = (state.get("visualPublication") or {}).get("id")
+                if previous_id and previous_id != identifier:
+                    self._reply_visuals = [row for row in self._reply_visuals if row["id"] != previous_id]
             if not any(row["id"] == identifier for row in self._reply_visuals):
                 if len(self._reply_visuals) >= 8:
                     raise ValueError("This answer already contains eight visual bundles")
                 self._reply_visuals.append({"id": identifier})
-            if presentation is not None and self._task_completion:
-                self._task_completion['visualPublication']={**presentation,'id':identifier}
+            if presentation is not None and state:
+                state["visualPublication"] = {**presentation, "id": identifier}
             self._write_state()
         return True
 
@@ -800,7 +825,7 @@ class TaskReportStore:
             self._tool_stats[tool] = stat
             if len(self._tool_stats) > 128:
                 self._tool_stats.pop(next(iter(self._tool_stats)))
-            self._occupancy_from_result(tool, result, arguments or {}, failed)
+            self._occupancy_from_result(tool, result, arguments or {}, fact["outcome"] == "error")
             if tool == 'inspect_event' and fact['outcome'] != 'error' and self._task_completion:
                 inspection = _parsed_result(result)
                 if isinstance(inspection, Mapping) and isinstance(inspection.get('drawCall'), Mapping):

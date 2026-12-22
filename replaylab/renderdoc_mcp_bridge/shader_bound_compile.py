@@ -50,7 +50,10 @@ def _d3d_preprocess(dll, source, filename):
         size=ctypes.WINFUNCTYPE(ctypes.c_size_t,ctypes.c_void_p)(table[4])(pointer)
         return ctypes.string_at(address,size)
     try:
-        status=function(buffer,len(raw),filename.encode("utf8"),None,None,ctypes.byref(output),ctypes.byref(errors))
+        # D3DPreprocess prefixes relative paths with the ANSI working directory
+        # in #line. Resolve it here so the whole directive uses UTF-8.
+        source_name = os.path.abspath(filename).encode("utf8")
+        status=function(buffer,len(raw),source_name,None,None,ctypes.byref(output),ctypes.byref(errors))
         if status<0:raise RuntimeError(blob(errors).decode("utf8",errors="replace"))
         raw=blob(output)
         if raw.endswith(b"\0"):raw=raw[:-1]

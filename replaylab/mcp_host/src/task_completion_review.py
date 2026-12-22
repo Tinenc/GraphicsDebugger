@@ -34,6 +34,20 @@ TASK_REVIEW_TOOL_DESCRIPTION = (
     "with a plain-language overview, ordered steps referencing every contributor EID, and how they combine. "
     "That is the standalone answer shown to the user."
 )
+
+
+def _optional_object(properties: dict, required: list[str], description: str) -> dict:
+    # Responses may require every field, so an absent assessment needs a null
+    # alternative. Vertex accepts anyOf but cannot parse an array of types.
+    return {
+        "description": description,
+        "anyOf": [
+            {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
+            {"type": "null"},
+        ],
+    }
+
+
 TASK_REVIEW_TOOL_SCHEMA = {
     "type": "object", "properties": {
         "verdict": {"type": "string", "enum": ["needs_work", "complete", "blocked"]},
@@ -47,11 +61,12 @@ TASK_REVIEW_TOOL_SCHEMA = {
         "findings": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 2000}},
         "next_actions": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 2000}},
         "blocker": {"type": "string", "maxLength": 4000, "default": ""},
-        "visual_review": {"type":"string","maxLength":8000,"default":""},
-        "visual_checks": {"type": "object", "properties": {
+        "visual_review": {"type": "string", "maxLength": 8000, "default": "",
+                          "description": "Leave empty unless a visual reply was published."},
+        "visual_checks": _optional_object({
             key: {"type": "string", "minLength": 1, "maxLength": 1000} for key in VISUAL_CHECKS
-        }, "required": list(VISUAL_CHECKS), "additionalProperties": False},
-        "reviewed_answer": {"type": "object", "properties": {
+        }, list(VISUAL_CHECKS), "Omit or use null unless reviewing a published layered effect."),
+        "reviewed_answer": _optional_object({
             "overview": {"type": "string", "minLength": 16, "maxLength": 1000},
             "steps": {"type": "array", "minItems": 2, "maxItems": 12, "items": {
                 "type": "object", "properties": {
@@ -61,12 +76,12 @@ TASK_REVIEW_TOOL_SCHEMA = {
             }},
             "combined": {"type": "string", "minLength": 12, "maxLength": 1200},
             "inactive": {"type": "string", "maxLength": 1200},
-        }, "required": ["overview", "steps", "combined"], "additionalProperties": False},
-        "decision_request": {"type": ["object","null"], "properties": {
+        }, ["overview", "steps", "combined"], "Omit or use null unless explaining a published layered effect."),
+        "decision_request": _optional_object({
             "question": {"type":"string","minLength":1,"maxLength":2000},
             "options": {"type":"array","minItems":2,"maxItems":3,"items":{"type":"string","minLength":1,"maxLength":512}},
             "evidence": {"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":2000}},
-        },"required":["question","options","evidence"],"additionalProperties":False},
+        }, ["question", "options", "evidence"], "Omit or use null unless a user decision is required."),
     }, "required": ["verdict", "criteria", "findings", "next_actions"], "additionalProperties": False,
 }
 _VOLATILE = frozenset({"updatedunixns", "timestampunixns", "timestamp", "elapsedms", "durationms",
@@ -130,12 +145,52 @@ def _reviewed_explanation(answer: Any, related_events: list[int]) -> str:
     return '\n\n'.join(p for p in parts if p)
 
 
+def effect_delivery_gaps(state: Mapping[str, Any]) -> list[str]:
+    if state.get("effectExplanationRequired") is not True:
+        return []
+    publication = state.get("visualPublication") or {}
+    delivered = {row.get("type") for row in publication.get("cards", []) if isinstance(row, Mapping)}
+    gaps = [name for kind, name in (("compare", "comparison"), ("diagram", "diagram")) if kind not in delivered]
+    code_count = publication.get("shaderImplementationCodeCount")
+    if type(code_count) is not int or code_count <= 0:
+        gaps.append("shader-implementation")
+    return gaps
+
+
+def visual_explanation_missing(state: Mapping[str, Any]) -> bool:
+    if state.get("visualExplanationRequired") is not True:
+        return False
+    publication = state.get("visualPublication") or {}
+    for card in publication.get("cards", []):
+        if not isinstance(card, Mapping):
+            continue
+        if card.get("type") in {"image", "compare", "mesh", "mesh-uv"}:
+            return False
+        if card.get("type") == "diagram" and type(card.get("edgeCount")) is int and card["edgeCount"] > 0:
+            return False
+    return True
+
+
 def make_review(state: Mapping[str, Any], verdict: str, criteria: list[dict[str, str]],
                 findings: list[str], next_actions: list[str], blocker: str = "", decision_request: dict | None = None,
                 visual_review: str = '', visual_checks: dict[str, str] | None = None,
                 reviewed_answer: dict | None = None) -> dict[str, Any]:
     if verdict not in {"needs_work", "complete", "blocked"}:
         raise ValueError("verdict must be needs_work, complete or blocked")
+    if verdict == "complete":
+        gaps = effect_delivery_gaps(state)
+        if gaps:
+            raise ValueError(
+                "Captured effect explanation is missing: " + ", ".join(gaps) + ". "
+                "Use publish_visual_reply for the complete same-turn bundle with the supported comparison, calculation diagram and "
+                "exact current Shader implementation via a code card or diagram codeBlocks. "
+                "Preserve valid published views when adding code. If a deliverable is infeasible after recovery, "
+                "record its actual blocker and retain the verified work.")
+        if visual_explanation_missing(state):
+            raise ValueError(
+                "This capture explanation needs a published visual in the same answer. Use publish_visual_reply "
+                "with a relevant image, comparison, mesh view or connected diagram grounded in the "
+                "inspected evidence. Include it in the completion review.")
     if not isinstance(criteria, list) or not 1 <= len(criteria) <= 16:
         raise ValueError("criteria must contain 1-16 requirements from the current user request")
     for row in criteria:
@@ -232,6 +287,12 @@ def state_view(state: Mapping[str, Any]) -> dict[str, Any]:
               "progressTrackingSaturated": state.get("progressTrackingSaturated") is True}
     if state.get('visualPublication'):result['visualPublication']=state['visualPublication']
     if state.get('markedRenderTarget'):result['markedRenderTarget']=True
+    if state.get("effectExplanationRequired"):
+        result["effectExplanationRequired"] = True
+        result["effectDeliveryGaps"] = effect_delivery_gaps(state)
+    if state.get("visualExplanationRequired"):
+        result["visualExplanationRequired"] = True
+        result["visualExplanationMissing"] = visual_explanation_missing(state)
     if isinstance(state.get("reviewError"), str):
         result["reviewError"] = state["reviewError"][:600]
     review = state.get("review")

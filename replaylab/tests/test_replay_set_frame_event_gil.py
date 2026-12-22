@@ -351,6 +351,10 @@ def qt_replay_heartbeat_probe(replay_gil_probe):
     if sys.platform != "win32":
         pytest.skip("This packaged Qt/Python integration regression currently requires Windows")
     qt = Path(os.environ.get("BREAD_TEST_QT_ROOT", r"C:\Qt\5.15.2\msvc2019_64"))
+    headers = qt / "include"
+    if "BREAD_TEST_QT_ROOT" not in os.environ and not (qt / "lib/Qt5Widgets.lib").is_file():
+        qt = ROOT / "qrenderdoc/3rdparty/qt/x64"
+        headers = qt.parent / "include"
     if not (qt / "lib/Qt5Widgets.lib").is_file():
         pytest.skip("Qt 5 development libraries are required for the GUI heartbeat regression")
     scratch = replay_gil_probe._probe_scratch
@@ -447,9 +451,9 @@ int main(int argc, char **argv)
     compiler = replay_gil_probe._probe_compiler
     objects = compiler.compile(
         [str(source)], output_dir=str(scratch),
-        include_dirs=[sysconfig.get_path("include"), str(qt / "include"),
-                      str(qt / "include/QtCore"), str(qt / "include/QtGui"),
-                      str(qt / "include/QtWidgets"), str(ROOT / "qrenderdoc")],
+        include_dirs=[sysconfig.get_path("include"), str(headers),
+                      str(headers / "QtCore"), str(headers / "QtGui"),
+                      str(headers / "QtWidgets"), str(ROOT / "qrenderdoc")],
         extra_postargs=["/EHsc", "/std:c++14"],
     )
     executable = scratch / "qt_replay_heartbeat.exe"
@@ -462,7 +466,8 @@ int main(int argc, char **argv)
     environment = dict(os.environ)
     environment.update({
         "PATH": str(qt / "bin") + os.pathsep + sys.base_prefix + os.pathsep + environment.get("PATH", ""),
-        "QT_PLUGIN_PATH": str(qt / "plugins"), "QT_QPA_PLATFORM": "offscreen",
+        "QT_PLUGIN_PATH": str(qt / "plugins"),
+        "QT_QPA_PLATFORM": "offscreen" if (qt / "plugins/platforms/qoffscreen.dll").exists() else "windows",
         "PYTHONHOME": sys.base_prefix, "PYTHONNOUSERSITE": "1",
     })
     return executable, environment

@@ -41,6 +41,8 @@ CORE_DIRECT_TOOLS: tuple[str, ...] = (
     "validate_frame_render_flow",
     "publish_frame_render_flow",
     "get_host_runtime_status",
+    "find_draws_by_resource",
+    "capture_draw_image",
     "inspect_event",
     "inspect_pixel_object",
     "inspect_shader",

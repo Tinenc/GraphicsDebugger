@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from enum import Enum
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from replaylab_agent.acp_session import ACPMainAgentSession
 from replaylab_agent.connectors.acp import ACPConnector, _connection_models
+from replaylab_agent.errors import ProviderCapabilityError
 
 
 class Category(Enum):
@@ -118,3 +121,53 @@ async def test_model_selection_accepts_dict_and_plural_model_option(tmp_path) ->
     assert calls == [
         {"config_id": "models", "session_id": "session-1", "value": "model-a"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_acp_discovers_and_applies_the_selected_models_reasoning_effort(tmp_path):
+    fixture = Path(__file__).parent / "fixtures" / "fake_acp_agent.py"
+    command = [sys.executable, str(fixture), "no-mcp", "reasoning-options"]
+    connector = ACPConnector(command, cwd=tmp_path, timeout=5)
+    discovered = await connector.test_connection(authenticate=False, reasoning_for_model="advanced")
+    assert discovered["model"] == "advanced"
+    assert discovered["efforts"] == ["low", "max"]
+    defaults = await connector.test_connection(authenticate=False, reasoning_for_model="")
+    assert defaults["model"] == "fast"
+    assert defaults["efforts"] == ["low"]
+
+    settings = dict(command=command, cwd=tmp_path, allowed_tools=frozenset(), env=None, timeout=5)
+    async with ACPMainAgentSession(**settings, model="advanced", reasoning_effort="max") as session:
+        assert (await session.prompt("respond")).final_text == "advanced/max"
+    async with ACPMainAgentSession(**settings, model="advanced") as session:
+        assert (await session.prompt("respond")).final_text == "advanced/low"
+    with pytest.raises(ProviderCapabilityError, match="reasoning effort"):
+        await ACPMainAgentSession(**settings, model="fast", reasoning_effort="max").open()
+
+
+@pytest.mark.asyncio
+async def test_acp_preloads_efforts_for_confirmed_models_without_prompting(tmp_path):
+    fixture = Path(__file__).parent / "fixtures" / "fake_acp_agent.py"
+    command = [sys.executable, str(fixture), "no-mcp", "reasoning-options", "preload-reasoning"]
+    connector = ACPConnector(command, cwd=tmp_path, timeout=5)
+    details = await connector.test_connection(preload_model_reasoning=True)
+
+    assert details["models"] == ["fast", "unavailable", "unconfirmed", "fixed", "advanced"]
+    assert details["modelReasoningEfforts"] == {
+        "fast": ["low"], "advanced": ["low", "max"], "fixed": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_acp_preloads_cold_deepseek_account_models_in_the_same_session(tmp_path, monkeypatch):
+    import replaylab_agent.connectors.acp as acp
+
+    monkeypatch.setattr(acp, "deepseek_harness_auth_source", lambda _env: "account")
+    fixture = Path(__file__).parent / "fixtures" / "fake_acp_agent.py"
+    command = [sys.executable, str(fixture), "no-mcp", "reasoning-options", "preload-deepseek"]
+    connector = ACPConnector(command, cwd=tmp_path, timeout=5, provider_id="deepseek-harness-acp")
+    details = await connector.test_connection(preload_model_reasoning=True)
+
+    official = '["deepseek-official","deepseek-v4-flash"]'
+    account = '["deepseek-account","deepseek-flash"]'
+    assert details["models"] == [official, account]
+    assert details["modelReasoningEfforts"] == {account: ["low"]}

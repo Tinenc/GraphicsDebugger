@@ -141,6 +141,46 @@ def test_first_request_projects_only_its_own_conversation():
     assert followup["conversation"]["messages"][0]["content"] == "An earlier answer in this chat."
 
 
+@pytest.mark.parametrize(("model", "override", "expected"), [
+    ("deepseek-flash", None, True),
+    ("deepseek-flash", False, False),
+    ("deepseek-v4-pro", None, False),
+    ("deepseek-v4-pro", True, True),
+])
+def test_chat_image_attachment_uses_this_turns_model_and_option(model, override, expected):
+    from langchain_core.messages import HumanMessage
+    from langchain_openai import ChatOpenAI
+    from replaylab_agent.agent_contracts import RunRequest
+    from replaylab_agent.deep_engine import _DeepRun
+    from replaylab_agent.profiles import Profile
+
+    data = b"\x89PNG\r\n\x1a\nuser-image"
+    image = _binary_attachment("img", data, kind="image", media_type="image/png", title="img.png")
+    envelope = ConversationEnvelope.model_validate({
+        "schema": CONVERSATION_SCHEMA,
+        "request": {"role": "user", "content": "Inspect the screenshot.", "attachments": [image]},
+    })
+    profile = Profile(
+        id="ds", preset="deepseek", model="deepseek-v4-pro",
+        models=["deepseek-flash", "deepseek-v4-pro"],
+        options={} if override is None else {"image_input": override},
+    )
+    request = RunRequest(render_conversation_prompt(envelope), profile, "test-image", model=model)
+    run = _DeepRun.__new__(_DeepRun)
+    run.request = request
+    run._input_archive = None
+    prompt, _ = run.user_prompt()
+    wire = ChatOpenAI(api_key="test", model=model, use_responses_api=False)._get_request_payload(
+        [HumanMessage(content=prompt)]
+    )["messages"][0]["content"]
+    if expected:
+        assert wire[1]["image_url"]["url"] == "data:image/png;base64," + image["content"]
+        assert image["content"] not in wire[0]["text"]
+    else:
+        assert isinstance(wire, str) and "metadata-only-unsupported" in wire
+        assert image["content"] not in wire
+
+
 def test_provider_projection_never_places_binary_base64_in_control_text() -> None:
     current_png = b"\x89PNG\r\n\x1a\ncurrent-image-secret-42"
     current_file = b"opaque-file-secret-73\x00\xff"

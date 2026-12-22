@@ -34,6 +34,7 @@ class ProviderContext:
     task_id: str = ""
     conversation_id: str = ""
     inherit_desktop_capabilities: bool = False
+    reasoning_effort: str = ""
 
     @property
     def protocol(self) -> str:
@@ -191,7 +192,7 @@ _CODEX_CONFIG_OVERRIDES = (
     "features.memories=false",
     "project_doc_max_bytes=0",
     "project_doc_fallback_filenames=[]",
-    "tools.view_image=true",
+    # Image viewing is native. New app-server releases reject this legacy override.
     'web_search="disabled"',
     'history.persistence="none"',
     "allow_login_shell=false",

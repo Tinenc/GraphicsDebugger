@@ -229,7 +229,8 @@ def refresh_toolchain(service: Any, root: Path, *, expected_plan: str, expected_
 
 
 def prepare_compile_binding(service: Any, root: Path, *, expected_workspace_id=None,
-                            expected_original_sha256=None) -> bool:
+                            expected_original_sha256=None, expected_source_sha256=None,
+                            host_instance_id=None) -> bool:
     """One bounded repair at an explicit compile/preview boundary.
 
     Ordinary status/source reads never mutate a workspace. A replaced recipe
@@ -245,7 +246,7 @@ def prepare_compile_binding(service: Any, root: Path, *, expected_workspace_id=N
         raise ManifestValidationError("Shader compiler source/original identity changed")
     plan = manifest.get("routePlan")
     if not isinstance(plan, Mapping):
-        return _prepare_legacy_compiler(service, root, manifest)
+        return _prepare_legacy_compiler(service, root, manifest, expected_source_sha256)
     try:
         service._validate_route_plan(manifest, str(plan.get("inputFormat")), compile_only=True)
         return False
@@ -258,13 +259,16 @@ def prepare_compile_binding(service: Any, root: Path, *, expected_workspace_id=N
             raise
     manifest = service._load_manifest(root, allow_stale_route_bindings=True, validate_latest_candidate=False)
     unused_path, source, unused_record = service._source_for_toolchain_migration(root, manifest)
+    source_sha256 = hashlib.sha256(source).hexdigest()
+    if expected_source_sha256 is not None and source_sha256 != expected_source_sha256:
+        raise ManifestValidationError("canonical source changed before compiler refresh")
     refresh_toolchain(service, root, expected_plan=manifest["routePlan"]["planSha256"],
-        expected_source=hashlib.sha256(source).hexdigest(), host_instance_id=None,
+        expected_source=source_sha256, host_instance_id=host_instance_id,
         recover_legacy=False, automatic=True)
     return True
 
 
-def _prepare_legacy_compiler(service, root, manifest):
+def _prepare_legacy_compiler(service, root, manifest, expected_source_sha256):
     """Retain pre-route workspaces and their original decompilation records."""
     from .workspace import (_lock_for, _WorkspaceFileLock, _operation_binding,
                             _source_path, _source_bytes, _utc_now, _write_manifest_with_retry)
@@ -289,6 +293,9 @@ def _prepare_legacy_compiler(service, root, manifest):
         service.source_edit_status(root)
         source = _source_path(root, manifest)
         source_bytes = _source_bytes(source)
+        source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+        if expected_source_sha256 is not None and source_sha256 != expected_source_sha256:
+            raise ManifestValidationError("canonical source changed before compiler refresh")
         history = root / "toolchain-history" / uuid.uuid4().hex
         if history.parent.is_symlink():
             raise ManifestValidationError("toolchain history must not be redirected")
@@ -303,7 +310,7 @@ def _prepare_legacy_compiler(service, root, manifest):
         updated["history"].append({"operation": "legacy-compiler-refresh", "status": "source-preserved-candidates-invalidated",
             "previousManifestPath": str((history / "manifest.json").relative_to(root)).replace("\\", "/"),
             "previousManifestSha256": hashlib.sha256(old_bytes).hexdigest(),
-            "preservedSourceSha256": hashlib.sha256(source_bytes).hexdigest()})
+            "preservedSourceSha256": source_sha256})
         if source.read_bytes() != source_bytes or (root / "manifest.json").read_bytes() != old_bytes:
             raise ToolchainRoutingError("workspace changed before legacy compiler refresh commit")
         _write_manifest_with_retry(root / "manifest.json", updated)

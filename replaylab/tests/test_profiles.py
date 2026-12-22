@@ -266,7 +266,7 @@ def test_profile_numeric_options_are_finite_and_bounded() -> None:
 
 
 def test_model_settings_are_mapped_instead_of_silently_ignored(monkeypatch) -> None:
-    from replaylab_agent.connectors import langchain_models
+    from replaylab_agent.connectors import langchain_models, reasoning_shim
 
     profile = Profile(
         id="settings",
@@ -282,16 +282,8 @@ def test_model_settings_are_mapped_instead_of_silently_ignored(monkeypatch) -> N
         },
     )
     profile.validate()
-    seen = {}
-
-    class FakeModule:
-        @staticmethod
-        def ChatOpenAI(**kwargs):
-            seen.update(kwargs)
-            return kwargs
-
-    monkeypatch.setattr(langchain_models, "_load", lambda *_args: FakeModule)
-    langchain_models.build_chat_model(
+    monkeypatch.setattr(reasoning_shim, "install_reasoning_shim", lambda: dict)
+    seen = langchain_models.build_chat_model(
         profile, environ={profile.key_env: "test-key"}
     )
     assert seen["max_tokens"] == 512
@@ -303,14 +295,13 @@ def test_model_settings_are_mapped_instead_of_silently_ignored(monkeypatch) -> N
     assert seen["use_responses_api"] is True
     assert seen["reasoning"]["effort"] == "medium"
     assert "reasoning_effort" not in seen
-    seen.clear()
     chat_profile = Profile(
         id="settings-chat", preset="openai", model="model",
         base_url="https://api.openai.test/v1",
         options={"api": "chat", "reasoning_effort": "low"},
     )
     chat_profile.validate()
-    langchain_models.build_chat_model(chat_profile, environ={chat_profile.key_env: "test-key"})
+    seen = langchain_models.build_chat_model(chat_profile, environ={chat_profile.key_env: "test-key"})
     assert seen["reasoning_effort"] == "low"
     assert "reasoning" not in seen
     with pytest.raises(ConfigurationError, match="requires options.api_version"):

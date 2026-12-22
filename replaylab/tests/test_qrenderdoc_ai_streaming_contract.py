@@ -111,6 +111,42 @@ def test_jsonl_pollers_scan_chunks_without_repeated_front_removal() -> None:
     assert "MaxTailReadBytes = 128 * 1024" in monitor
 
 
+def test_main_heartbeat_reaches_the_trace_without_mutating_the_transcript(tmp_path) -> None:
+    import json
+
+    from replaylab_agent.agent_progress import ProgressReporter
+    from replaylab_agent.events import TaskEventWriter
+
+    writer = TaskEventWriter(tmp_path, "main-heartbeat")
+    reporter = ProgressReporter(writer, profile_id="fixture", backend="fixture")
+    reporter.main_started()
+    for elapsed in (2, 4, 6):
+        reporter.main_heartbeat(elapsed_seconds=elapsed, children=0)
+    reporter.main_completed("Analysis complete")
+    records = [json.loads(line) for line in writer.path.read_text(encoding="utf-8").splitlines()]
+
+    source = _source("AIAssistant.cpp")
+    consume = _section(source, "void AIAssistant::consumeTaskEvent(", "void AIAssistant::finishTask(")
+    trace = consume.index("m_AgentTraceStore->ConsumeEvent(event);")
+    timestamp = consume.index("qint64 eventTimestampMs")
+    filter_code = consume[trace:timestamp]
+    assert trace > consume.index("m_TaskSequences[taskId] = sequence;")
+    assert timestamp < consume.index('setTaskState(taskId, lit("running"), false);')
+    assert filter_code.count("return;") == 1
+
+    def heartbeat(record):
+        data = record["data"]
+        return (
+            f'kind == lit("{record["kind"]}")' in filter_code
+            and all(
+                f'eventData.value(lit("{key}")).toString() == lit("{data[key]}")' in filter_code
+                for key in ("phase", "status", "activityTitleId")
+            )
+        )
+
+    assert [heartbeat(record) for record in records] == [False, True, True, True, False]
+
+
 def test_trace_buffers_keep_trim_headroom_and_skip_per_token_cache_metadata() -> None:
     source = _source("AIAgentTraceStore.cpp")
     assert "TaskEventLogTrimTargetChars = 6 * 1024 * 1024" in source
@@ -195,7 +231,8 @@ def test_conversation_scroll_uses_persistent_follow_tail_state() -> None:
     assert "cursorForPosition(QPoint(anchorX, 1))" in source
     assert "m_Browser->cursorRect(cursor).top()" in source
     assert "scheduleViewportAnchorRestore();" in constructor
-    assert "document->setHtml(inlineTranscriptStyles(html));" in render
+    assert render.index("inlineTranscriptStyles(html)") < render.index("document->setHtml(inlined);")
+    assert render.index("document->setHtml(inlined);") < render.index("m_Browser->setDocument(document);")
     assert render.index("m_AdjustingScroll = true;") < render.index("m_Browser->setDocument(document);")
     assert render.index("m_Browser->setDocument(document);") < render.index("m_AdjustingScroll = false;")
     assert "if(m_FollowTail)" in render
@@ -284,10 +321,10 @@ def test_live_conversation_appends_without_refreshing_the_document_or_selection(
     assert "overlay.length = entry.length;" in elapsed_tick
     assert "setElapsedOverlays(overlays)" in elapsed_tick
     assert "insertText(" not in elapsed_tick
-    assert "canKeepTranscriptDocument(m_Messages, messages)" in setter
+    assert "canKeepTranscriptDocument(previousPage, messages.mid(first, end - first))" in setter
     assert "if(keepDocument && !flushSelectionRender)" in setter
     keep_document = setter[setter.index("if(keepDocument && !flushSelectionRender)") :]
-    keep_document = keep_document[: keep_document.index("bool hasLive = false;")]
+    keep_document = keep_document[: keep_document.index("const bool latestPage")]
     assert "updateLiveTextTimer();" in keep_document
     assert "render();" not in keep_document
     assert "&QTextBrowser::selectionChanged" in constructor
@@ -298,7 +335,7 @@ def test_live_conversation_appends_without_refreshing_the_document_or_selection(
     assert "bool hadLive = false;" in setter
     assert "bool hasLive = false;" in setter
     assert (
-        "if(!conversationChanged && !m_FollowTail && !hadLive && !hasLive)" in setter
+        "if(latestPage && !conversationChanged && !m_FollowTail && !hadLive && !hasLive)" in setter
     )
     assert "m_RenderPendingWhileDetached = true;" in setter
     assert "return;" in setter
@@ -568,7 +605,9 @@ def test_chat_without_capture_bridge_still_reaches_agent() -> None:
     # Capture actions need an open RDC at submission. Ordinary conversation
     # and explicitly mentioned general Skills do not.
     assert "if(!intentKind.isEmpty() && !m_Ctx.IsCaptureLoaded())" in start
-    assert "if(findBridgeBinding(&request.contextInstanceId, &request.requestedCaptureSessionId))" in start
+    assert "findBridgeBinding(&request.contextInstanceId, &request.requestedCaptureSessionId)" in start
+    assert "if(hasAnnotation && !replayBound)" in start
+    assert "annotationSession))" in start
     assert "request.contextFreezeRequired = true;" in start
     assert 'appendSystem(tr("The capture bridge is not ready yet."), true);' not in start
     assert "else if(request.contextFreezeRequired)" in launch
@@ -746,9 +785,15 @@ def test_conversations_own_model_affinity_and_run_in_independent_process_lanes()
     # A store this session could not read is never written back, so a transient read
     # failure (file locked, size cap, newer schema) cannot replace the user's history
     # with the blank thread the panel creates to stay usable.
-    assert "if((repairedConnectionSelections || removedDeletedConversations) && !m_ConversationStoreReadOnly)" in source
-    assert "if(m_ConversationStoreReadOnly)\n    return;" in source
-    assert "m_ConversationStoreReadOnly = !storeError.isEmpty();" in source
+    assert "if(!m_GlobalConversationStoreReadOnly)\n    saveConversationScope(QString());" in source
+    assert "!m_CaptureConversationPath.isEmpty() && !m_CaptureConversationStoreReadOnly" in source
+    assert "m_GlobalConversationStoreReadOnly = !globalError.isEmpty();" in source
+    assert "m_CaptureConversationStoreReadOnly = !captureError.isEmpty();" in source
+    schedule_save = _section(
+        source, "void AIAssistant::scheduleConversationSave()", "void AIAssistant::updateCaptureStatus()"
+    )
+    assert "m_ConversationSaveTimer->start(" in schedule_save
+    assert "m_CaptureConversationPath" not in schedule_save
     assert "if(repairedConnectionSelections && !m_LoadingConversations)" in selection
     assert "Wait for active AI tasks before switching models." not in selection
     assert "Wait for active AI tasks before switching connections." not in selection

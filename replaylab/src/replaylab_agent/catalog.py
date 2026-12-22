@@ -53,6 +53,8 @@ class ProviderPreset:
     # model-fetch command returns exactly these so the UI shows a dropdown instead
     # of a free-text box, avoiding typos.
     selectable_models: tuple[str, ...] = ()
+    # The preset's own direct API honors an explicit generation limit.
+    supports_max_output_tokens: bool = False
 
     @property
     def configuration_mode(self) -> Literal["api", "subscription"]:
@@ -98,6 +100,7 @@ PRESETS: tuple[ProviderPreset, ...] = (
         "https://api.openai.com/v1",
         "OPENAI_API_KEY",
         declared_capabilities=_RICH,
+        supports_max_output_tokens=True,
     ),
     ProviderPreset(
         "anthropic",
@@ -107,6 +110,7 @@ PRESETS: tuple[ProviderPreset, ...] = (
         "https://api.anthropic.com",
         "ANTHROPIC_API_KEY",
         declared_capabilities=_RICH,
+        supports_max_output_tokens=True,
         note=(
             "Uses an Anthropic API key. To use a Claude Code subscription instead, select the "
             "separate Claude Code ACP preset; it wraps the official Claude Code CLI with the "
@@ -122,6 +126,7 @@ PRESETS: tuple[ProviderPreset, ...] = (
         "https://generativelanguage.googleapis.com",
         "GOOGLE_API_KEY",
         declared_capabilities=_RICH,
+        supports_max_output_tokens=True,
     ),
     ProviderPreset(
         "vertex",
@@ -130,6 +135,7 @@ PRESETS: tuple[ProviderPreset, ...] = (
         "google-cloud",
         auth="adc",
         declared_capabilities=_RICH,
+        supports_max_output_tokens=True,
     ),
     ProviderPreset(
         "azure-openai",
@@ -360,8 +366,8 @@ PRESETS: tuple[ProviderPreset, ...] = (
         subscription_login=("gemini",),
         subscription_login_mode="terminal",
         subscription_instruction=(
-            "Choose Sign in with Google in the Gemini terminal, complete the browser flow, "
-            "then exit the terminal after authentication succeeds."
+            "Choose Sign in with Google in the Gemini terminal. Use /auth to change an existing "
+            "login, then exit after authentication succeeds."
         ),
         note=(
             "Gemini authenticates interactively before Bread AI starts `gemini --acp`. Model "
@@ -375,6 +381,57 @@ PRESETS: tuple[ProviderPreset, ...] = (
         ),
     ),
     ProviderPreset(
+        "antigravity-acp",
+        "Antigravity CLI (ACP)",
+        "agent",
+        "acp",
+        command=("agy", "acp", "--process-per-session"),
+        auth="managed",
+        declared_capabilities=frozenset({"chat", "tools", "approvals"}),
+        subscription_login=("agy", "acp", "--login"),
+        subscription_login_mode="terminal",
+        subscription_instruction=(
+            "Complete Google sign-in in the Antigravity CLI terminal (`agy acp --login`), "
+            "then exit the terminal after authentication succeeds."
+        ),
+        note=(
+            "Connects Google Antigravity CLI via the official `agy acp` Agent Client Protocol "
+            "server. Model choices are imported when exposed by the ACP session; otherwise leave "
+            "the model blank for Antigravity's default. Note: Antigravity Desktop alone does not "
+            "install `agy`; install the Antigravity CLI first."
+        ),
+        install_hint=(
+            "Antigravity CLI (`agy`) was not found. Install it in PowerShell with "
+            "`irm https://antigravity.google/cli/install.ps1 | iex`, then restart BreadUltra. "
+            "Official guide: https://antigravity.google/docs/getting-started"
+        ),
+    ),
+    ProviderPreset(
+        "deepseek-harness-acp",
+        "DeepSeek Harness (ACP)",
+        "agent",
+        "acp",
+        command=("dsh", "--profile", "acp"),
+        auth="managed",
+        declared_capabilities=frozenset({"chat", "tools", "approvals"}),
+        subscription_login=("dsh", "--profile", "web", "--host", "127.0.0.1", "--port", "0"),
+        subscription_login_mode="captured",
+        subscription_instruction=(
+            "Complete DeepSeek sign-in or save an API key in the browser. "
+            "Bread AI will test the connection automatically."
+        ),
+        note=(
+            "Uses the official DeepSeek Harness ACP profile. Configure access in the DeepSeek "
+            "Harness web page opened by the connection wizard. Bread AI uses the models and "
+            "thinking levels advertised by the ACP session."
+        ),
+        install_hint=(
+            "DeepSeek Harness with ACP support was not found. Install Node.js 24.9 or newer, "
+            "then run npm install -g @deepseek-ai/dsh and restart Bread AI. Official guide: "
+            "https://github.com/deepseek-ai/deepseek-harness"
+        ),
+    ),
+    ProviderPreset(
         "qwen-acp",
         "Qwen Code / Coding Plan (ACP)",
         "agent",
@@ -385,13 +442,13 @@ PRESETS: tuple[ProviderPreset, ...] = (
         subscription_login=("qwen",),
         subscription_login_mode="terminal",
         subscription_instruction=(
-            "Type /auth in the Qwen terminal, configure Alibaba ModelStudio Coding Plan or an "
-            "API provider, then exit after /doctor reports a usable configuration."
+            "Type /auth in the Qwen terminal and select the sign-in or API provider for this "
+            "connection. Exit after /doctor reports a usable configuration."
         ),
         note=(
-            "Qwen OAuth was discontinued on 2026-04-15. This wizard opens `qwen` for the current "
-            "/auth Coding Plan/API-provider setup, then tests `qwen --acp`. ACP model choices are "
-            "used when exposed; otherwise use the configured default or enter an exact model."
+            "This wizard opens `qwen` for /auth, then tests `qwen --acp`. Choose an authentication "
+            "method offered by your CLI version. ACP model choices are used when exposed; otherwise "
+            "use the configured default or enter an exact model."
         ),
         install_hint=(
             "Qwen Code was not found. Install it with `npm install -g "
@@ -455,9 +512,8 @@ PRESETS: tuple[ProviderPreset, ...] = (
         ),
         subscription_login_mode="terminal",
         subscription_instruction=(
-            "Choose Log in via Chinese Site in the CodeBuddy terminal, complete the browser "
-            "flow with the account that owns the subscription, then exit after authentication "
-            "succeeds."
+            "Choose Log in via Chinese Site in the CodeBuddy terminal. Use /login to change an "
+            "existing login, then exit after authentication succeeds."
         ),
         note=(
             "Uses the official CodeBuddy Code CLI and the signed-in CodeBuddy account "

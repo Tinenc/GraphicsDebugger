@@ -651,11 +651,22 @@ MainWindow::~MainWindow()
 
   m_Ctx.Replay().DisconnectFromRemoteServer();
 
-  // explicitly delete our children here, so that the MainWindow is still alive while they are
-  // closing.
-
+  // Close the child widgets while MainWindow is still alive. Destroying the Python shell in
+  // the central widget runs garbage collection, which can release the status bar's PySide
+  // wrapper. Keep ownership of the native status bar until Qt tears it down.
   setUpdatesEnabled(false);
-  qDeleteAll(findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly));
+  PythonContext::InvalidateNativeQtObject(ui->statusBar);
+
+  // A child's destructor can delete or reparent another widget in this snapshot.
+  QList<QPointer<QWidget>> widgets;
+  for(QWidget *widget : findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
+    widgets.push_back(widget);
+
+  for(const QPointer<QWidget> &widget : widgets)
+  {
+    if(widget && widget->parentWidget() == this)
+      delete widget.data();
+  }
 
   m_RemoteProbeSemaphore.acquire();
   m_RemoteProbe->wait();

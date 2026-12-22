@@ -210,7 +210,6 @@ def test_codex_process_hardening_keeps_read_only_workspace_tools() -> None:
         "features.plugins=false",
         "features.shell_tool=true",
         "features.unified_exec=true",
-        "tools.view_image=true",
         "features.hooks=false",
         "features.multi_agent=false",
         'web_search="disabled"',
@@ -219,6 +218,7 @@ def test_codex_process_hardening_keeps_read_only_workspace_tools() -> None:
         assert override in rendered
     assert "mcp_servers.Bread" not in rendered
     assert "agents.enabled=" not in rendered
+    assert "tools.view_image" not in rendered
 
 
 @pytest.mark.asyncio

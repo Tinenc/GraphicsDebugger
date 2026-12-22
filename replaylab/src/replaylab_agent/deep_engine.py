@@ -30,6 +30,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
 
 from .conversation import (
     PROVIDER_NATIVE_DOCUMENT_MEDIA_TYPES,
@@ -48,6 +49,7 @@ from .output_continuation import OutputContinuationLoop, continuation_prompt, ta
 from .context_management import (TRUNCATED_TOOLS_KEY, TaskInputArchive, configure_model_context,
                                  context_middleware, input_budget, output_limit_reason)
 from .connectors.openai_compatibility import PROVIDER_RETRY_ATTEMPT
+from .connectors.langchain_models import openai_api_surface
 from .agent_prompts import (
     deep_child_system_prompt,
     deep_main_system_prompt,
@@ -63,7 +65,9 @@ from .policy import AGENT_LOCAL_TOOLS, CORE_DIRECT_TOOLS, ordered_tool_names, to
 from .agent_registry import CatalogView
 from .agent_report import TaskReportStore, TASK_REVIEW_TOOL_SCHEMA, TASK_REVIEW_TOOL_DESCRIPTION
 from .task_review import (TaskReviewDecision, TaskReviewLoop, TaskActivityTracker, completion_review_state,
-                          emit_task_review, shader_review_state as review_state, work_identity, TASK_REVIEW_TOOL)
+                          emit_task_review, shader_review_state as review_state, work_identity, TASK_REVIEW_TOOL,
+                          EFFECT_DELIVERY_GUIDANCE, VISUAL_EXPLANATION_GUIDANCE,
+                          requests_effect_explanation, requests_visual_explanation)
 from .draft_recovery_reporting import emit_draft_recovery, recovery_note, retained_task_outputs
 from .agent_context import ProviderContext
 from .native_mcp import build_native_mcp_route
@@ -143,10 +147,11 @@ def import_deepagents() -> Any:
 
 
 # --------------------------------------------------------------------- tools
-def _langchain_tool(name: str, function: Any, description: str = "", args_schema: Any = None) -> Any:
+def _langchain_tool(name: str, function: Any, description: str = "", args_schema: Any = None,
+                    *, return_direct: bool = False) -> Any:
     from langchain_core.tools import StructuredTool
 
-    kwargs: dict[str, Any] = {"name": name}
+    kwargs: dict[str, Any] = {"name": name, "return_direct": return_direct}
     # MCP permits omitted descriptions, and generated forwarding functions do
     # not necessarily have docstrings. LangChain requires one of the two even
     # when an explicit JSON input schema is supplied.
@@ -212,12 +217,7 @@ def _effective_protocol(profile: Any) -> str:
 
     protocol = str(getattr(getattr(profile, "provider", None), "protocol", "") or "")
     if protocol in {"openai-chat", "openai-responses"}:
-        options = getattr(profile, "options", None) or {}
-        surface = str(options.get("api", "") or "").strip().lower()
-        if surface == "chat":
-            return "openai-chat"
-        if surface == "responses":
-            return "openai-responses"
+        return "openai-" + openai_api_surface(profile)
     return protocol
 
 
@@ -240,7 +240,12 @@ def _chat_tools_need_responses(error: BaseException) -> bool:
     return False
 
 
-def _wants_native_input(profile: Any, option: str, protocol: str) -> bool:
+# The official API also serves Flash under these two previous model IDs.
+# https://api-docs.deepseek.com/quick_start/pricing/
+_DEEPSEEK_VISION_MODELS = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
+
+
+def _wants_native_input(profile: Any, option: str, protocol: str, model: str = "") -> bool:
     """Explicit option wins; otherwise on when the connection carries that kind."""
 
     from .tool_media import protocol_media
@@ -248,13 +253,25 @@ def _wants_native_input(profile: Any, option: str, protocol: str) -> bool:
     value = (getattr(profile, "options", None) or {}).get(option)
     if value is True or value is False:
         return bool(value)
+    if option == "image_input" and protocol in {"openai-chat", "openai-responses"}:
+        endpoint = urlsplit(profile.endpoint)
+        # A compatible gateway can reuse the preset or model ID without
+        # supporting vision. Only infer support on the official service.
+        if (endpoint.scheme == "https" and endpoint.hostname == "api.deepseek.com"
+                and endpoint.port in {None, 443}):
+            return profile.resolve_model(model) in _DEEPSEEK_VISION_MODELS
     kind = "image" if option == "image_input" else "document"
     return bool(protocol_media(protocol).get(kind))
+
+
+def _request_images(request: RunRequest, protocol: str) -> bool:
+    return _wants_native_input(request.profile, "image_input", protocol, getattr(request, "model", ""))
 
 
 def _mcp_result_payload(result: Any, protocol: str, tool_name: str = "", *,
                         store: OwnedOutputStore | None = None,
                         authority: str = "first-party-host",
+                        image_input: bool = True,
                         chat_image_companion: bool = False) -> Any:
     """The tool result as the model should receive it on this connection.
 
@@ -274,7 +291,8 @@ def _mcp_result_payload(result: Any, protocol: str, tool_name: str = "", *,
     media = collect_media(result)
     if not media:
         return text
-    return build_tool_result(text, media, protocol, chat_image_companion=chat_image_companion)
+    return build_tool_result(text, media, protocol, image_input=image_input,
+                             chat_image_companion=chat_image_companion)
 
 
 class BreadMCPTools:
@@ -297,13 +315,17 @@ class BreadMCPTools:
         # that could not be started. Both are reported in the capability directory.
         self.user_mcp_tools: set[str] = set()
         self.failed_mcp_servers: dict[str, str] = {}
-        # How this provider carries an image back from a tool, if it can at all.
-        self._protocol = _effective_protocol(request.profile)
-        self._chat_image_companion = (self._protocol in {"openai-chat", "azure-openai"}
-                                     and _wants_native_input(request.profile, "image_input", self._protocol))
+        self.configure_media(request)
         self._output_store = OwnedOutputStore()
         self._upstream_output_paths: set[str] = set()
         self._review_store = TaskReportStore(request.task_id, event_root)
+
+    def configure_media(self, request: RunRequest) -> None:
+        """Use the active model API even when a compatibility retry changes it."""
+
+        self._protocol = _effective_protocol(request.profile)
+        self._image_input = _request_images(request, self._protocol)
+        self._chat_image_companion = self._image_input and self._protocol in {"openai-chat", "azure-openai"}
 
     @property
     def workspace_root(self) -> Path | None:
@@ -400,6 +422,7 @@ class BreadMCPTools:
                                 self._protocol,
                                 tool_name,
                                 store=self._output_store,
+                                image_input=self._image_input,
                                 chat_image_companion=self._chat_image_companion,
                             )
                             if isinstance(payload, str):
@@ -461,6 +484,7 @@ class BreadMCPTools:
                         return _mcp_result_payload(
                             await pool.call(bound_name, arguments), self._protocol, bound_name,
                             store=self._output_store, authority="user-configured-mcp-server",
+                            image_input=self._image_input,
                             chat_image_companion=self._chat_image_companion,
                         )
                     except asyncio.CancelledError:
@@ -663,7 +687,9 @@ class DeepAgentsEngine:
             model = self._model_factory(request.profile, request.model)
         else:
             from .connectors.langchain_models import build_chat_model
-            model = build_chat_model(request.profile, model=request.model)
+            model = build_chat_model(
+                request.profile, model=request.model, reasoning_effort=request.reasoning_effort
+            )
         return configure_model_context(model, request.profile, request.model)
 
     def subagent_effects(self) -> tuple[str, ...]:
@@ -740,19 +766,32 @@ class _DeepRun:
         self._context_model: Any = None
         self._model_input_budget: int | None = None
         self._main_tool_calls = 0
+        self._annotation_evidence = ""
         self._provider_output_seen = False
         self._workspace_root: Path | None = None
         self._owned_workspace_context: ProviderContext | None = None
         self._owned_turn_root: Path | None = None
         self._started = time.monotonic()
         envelope = parse_conversation_prompt(request.prompt)
+        self._marked_render_target = any(
+            item.context and item.context.annotation for item in envelope.request.attachments
+        )
+        capture = (request.context or {}).get("capture")
+        self._effect_explanation = requests_effect_explanation(
+            envelope, request.intent, marked_render_target=self._marked_render_target,
+            capture=capture,
+        )
+        self._visual_explanation = not self._effect_explanation and requests_visual_explanation(
+            envelope, request.intent, marked_render_target=self._marked_render_target, capture=capture,
+        )
         self.receipt_store = TaskReportStore(
             request.task_id,
             event_root,
             conversation_id=request.conversation_id or envelope.conversation_id,
         )
         self.receipt_store.begin_task_review(work_identity({"prompt": request.prompt, "intent": request.intent}),
-            marked_render_target=any(item.context and item.context.annotation for item in envelope.request.attachments))
+            marked_render_target=self._marked_render_target, effect_explanation=self._effect_explanation,
+            visual_explanation=self._visual_explanation)
         self._activity_tracker = TaskActivityTracker(self.receipt_store)
 
     def tools_used(self) -> set[str]:
@@ -1121,9 +1160,10 @@ class _DeepRun:
         ) -> str:
             """Ask the user a question and END this turn.
 
-            Use only when a material choice cannot be inferred. After calling it,
-            stop working and reply with one short sentence; the Host delivers the
-            question and the answer arrives with the user's next message.
+            Use only when a material target, scope, or user-owned-data choice
+            remains after safe defaults, authorized recovery and independent work.
+            Explain what choice remains, then call this tool on its own. Bread
+            displays the question and resumes with the user's next message.
 
             Args:
                 question: The question shown to the user.
@@ -1151,7 +1191,7 @@ class _DeepRun:
             get_logger().info("ask_user: %s", request.question[:200])
             return "Question recorded. End your turn now with one short sentence; do not call more tools."
 
-        return _langchain_tool(ASK_USER_TOOL, ask_user, args_schema=ASK_USER_SCHEMA)
+        return _langchain_tool(ASK_USER_TOOL, ask_user, args_schema=ASK_USER_SCHEMA, return_direct=True)
 
     def build_agent(self) -> tuple[Any, list[tuple[str, str]]]:
         from .agent_checkpoint import LatestCheckpointSaver
@@ -1200,6 +1240,10 @@ class _DeepRun:
             "middleware": [self._shader_file_middleware(backend), *self._tool_image_middleware(),
                            *context_middleware(model, backend, self._input_archive)],
         }
+        if self._effect_explanation:
+            system_prompt += "\n\n" + EFFECT_DELIVERY_GUIDANCE
+        elif self._visual_explanation:
+            system_prompt += "\n\n" + VISUAL_EXPLANATION_GUIDANCE
         kwargs[_create_prompt_key(create)] = system_prompt
         return create(**kwargs), listing
 
@@ -1214,8 +1258,7 @@ class _DeepRun:
 
     def _tool_image_middleware(self) -> list[Any]:
         protocol = _effective_protocol(self.request.profile)
-        if protocol not in {"openai-chat", "azure-openai"} or not _wants_native_input(
-                self.request.profile, "image_input", protocol):
+        if protocol not in {"openai-chat", "azure-openai"} or not _request_images(self.request, protocol):
             return []
         from .tool_image_middleware import chat_tool_image_middleware
         return [chat_tool_image_middleware()]
@@ -1227,7 +1270,8 @@ class _DeepRun:
             return ""
         # Host-authored interpretation rules belong in system instructions.
         # No attachment title, text, pixels or metadata become instructions.
-        return "RT annotation grounding for this request:\n" + RT_ANNOTATION_GUIDANCE + "\n\n"
+        return ("RT annotation grounding for this request:\n" + RT_ANNOTATION_GUIDANCE +
+                "\n\n" + self._annotation_evidence)
 
     def _filesystem_backend(self) -> Any:
         from .filesystem_backend import Utf8FilesystemBackend
@@ -1308,6 +1352,7 @@ class _DeepRun:
                 f"(This request was started from the RenderDoc button '{self.request.intent.get('kind')}'; "
                 "its arguments identify the button target; explicit conversation targets take precedence over the UI snapshot.)"
             )
+        protocol = _effective_protocol(self.request.profile)
         provider_input = prepare_provider_conversation_input(
             self.request.prompt,
             provider_name=self.request.profile.provider.title,
@@ -1317,14 +1362,12 @@ class _DeepRun:
             # vision model as a filename and a hash.
             native_image_media_types=(
                 PROVIDER_NATIVE_IMAGE_MEDIA_TYPES
-                if _wants_native_input(self.request.profile, "image_input",
-                                       _effective_protocol(self.request.profile))
+                if _request_images(self.request, protocol)
                 else ()
             ),
             native_file_media_types=(
                 PROVIDER_NATIVE_DOCUMENT_MEDIA_TYPES
-                if _wants_native_input(self.request.profile, "document_input",
-                                       _effective_protocol(self.request.profile))
+                if _wants_native_input(self.request.profile, "document_input", protocol)
                 else ()
             ),
         )
@@ -1395,6 +1438,16 @@ class _DeepRun:
         return await self._execute_with_tools()
 
     async def _execute_with_tools(self) -> RunResult:
+        from .annotation_evidence import annotation_replay_evidence
+
+        if self._marked_render_target:
+            capture = (self.request.context or {}).get("capture")
+            self._annotation_evidence = await asyncio.to_thread(
+                annotation_replay_evidence,
+                parse_conversation_prompt(self.request.prompt),
+                capture if isinstance(capture, Mapping) else {},
+                self.request.instance_id,
+            )
         agent, _listing = self.build_agent()
         prompt, language = self.user_prompt()
         self.reporter.main_started()
@@ -1427,6 +1480,8 @@ class _DeepRun:
                 profile, options={**profile.options, "api": "responses"}
             )
             self.request = replace(self.request, profile=response_profile)
+            if isinstance(self._tool_session, BreadMCPTools):
+                self._tool_session.configure_media(self.request)
             # The rejected first request may already have checkpointed its
             # HumanMessage. This branch proved no work/output happened, so a
             # fresh graph avoids appending the original request twice.
@@ -1887,14 +1942,39 @@ def _chunk_parts(chunk: Any) -> tuple[str, str]:
                     text += block["text"]
                 elif kind in {"thinking", "reasoning"}:
                     thinking += str(block.get("thinking") or block.get("reasoning") or block.get("text") or "")
+    # Provider- and SDK-version-specific carriers for the chain of thought. Collected from a
+    # single place so a new provider only needs one entry here.
     extra = getattr(chunk, "additional_kwargs", None) or {}
-    reasoning = extra.get("reasoning") if isinstance(extra, Mapping) else None
-    if isinstance(reasoning, Mapping):
-        for item in reasoning.get("summary") or []:
-            if isinstance(item, Mapping) and isinstance(item.get("text"), str):
-                thinking += item["text"]
-    elif isinstance(reasoning, str):
-        thinking += reasoning
+    if isinstance(extra, Mapping):
+        # Gemini / Vertex style: a list of parts with thought flags.
+        for part in extra.get("parts") or []:
+            if isinstance(part, Mapping) and part.get("thought"):
+                value = part.get("text")
+                if isinstance(value, str):
+                    thinking += value
+        # DeepSeek and several OpenAI-compatible providers stream the chain of thought in a
+        # field named `reasoning_content`; Anthropic-style providers use `thinking`; OpenAI
+        # reasoning models put a `reasoning.summary` object here. Accept all three.
+        direct = extra.get("reasoning_content")
+        if isinstance(direct, str) and direct:
+            thinking += direct
+        reasoning = extra.get("reasoning")
+        if isinstance(reasoning, Mapping):
+            for item in reasoning.get("summary") or []:
+                if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                    thinking += item["text"]
+        elif isinstance(reasoning, str):
+            thinking += reasoning
+        # Some langchain builds surface provider-specific blocks without a type tag.
+        for key in ("thinking", "reasoning_text"):
+            value = extra.get(key)
+            if isinstance(value, str) and value:
+                thinking += value
+    # Newer langchain-openai exposes the field as a top-level attribute instead.
+    if not thinking:
+        attr = getattr(chunk, "reasoning_content", None)
+        if isinstance(attr, str) and attr:
+            thinking += attr
     return text, thinking
 
 

@@ -134,6 +134,13 @@ def _fake_sdk(script: Any, holder: dict[str, Any]) -> _ACPSDK:
         allowed_outcome_type=None,
         denied_outcome_type=None,
         decline_elicitation_response_type=None,
+        accept_elicitation_response_type=None,
+        read_text_file_response_type=None,
+        write_text_file_response_type=None,
+        create_terminal_response_type=None,
+        terminal_output_response_type=None,
+        wait_terminal_exit_response_type=None,
+        terminal_exit_status_type=None,
     )
 
 
@@ -591,6 +598,28 @@ class ACPMainAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.text, "ok")
         self.assertEqual(holder["denied"], {"outcome": {"outcome": "cancelled"}})
         self.assertEqual(holder["allowed"]["outcome"]["outcome"], "selected")
+
+    async def test_antigravity_grants_only_the_exact_scoped_bread_tool_label(self) -> None:
+        holder: dict[str, Any] = {}
+        title = "Run mcp_Bread_inspect_event"
+        options = [_Option("allow", "Allow", "allow_once"), _Option("deny", "Deny", "reject_once")]
+
+        async def script(conn: _Connection) -> Any:
+            for index, (candidate, kind) in enumerate(((title, "other"), (title, "execute"),
+                                                        (title + "_ungranted", "other"))):
+                holder[index] = await conn.client.request_permission(
+                    conn.session_id, {"toolCallId": f"call-{index}", "title": candidate, "kind": kind,
+                                      "rawInput": {"toolSummary": "Inspect the event"}}, options,
+                )
+            await conn.say("ok")
+            return {"stopReason": "end_turn"}
+
+        with mock.patch.object(acp_session, "_load_acp_sdk", lambda: _fake_sdk(script, holder)):
+            async with self._session(holder, provider_id="antigravity-acp") as session:
+                self.assertEqual((await session.prompt("hello")).text, "ok")
+        self.assertEqual(holder[0]["outcome"]["outcome"], "selected")
+        for denied in (holder[1], holder[2]):
+            self.assertEqual(denied, {"outcome": {"outcome": "cancelled"}})
 
     async def test_session_new_does_not_drop_required_metadata(self) -> None:
         holder: dict[str, Any] = {}

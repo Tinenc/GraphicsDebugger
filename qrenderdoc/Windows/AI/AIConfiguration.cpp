@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
@@ -65,6 +66,13 @@ QJsonObject presetFor(const QString &id)
   for(const QJsonValue &value : AIConfiguration::providerPresets())
     if(value.toObject().value(QStringLiteral("id")).toString() == id)
       return value.toObject();
+  // The official DeepSeek Harness preset is known to the AgentHost catalog but may
+  // be absent from an older generated C++ catalog; keep the profile editable and
+  // let the AgentHost handle its ACP command and authentication.
+  if(id == QStringLiteral("deepseek-harness-acp"))
+    for(const QJsonValue &value : AIConfiguration::providerPresets())
+      if(value.toObject().value(QStringLiteral("id")).toString() == QStringLiteral("custom-acp"))
+        return value.toObject();
   return QJsonObject();
 }
 
@@ -117,6 +125,35 @@ QString endpointFor(const QJsonObject &row, const QJsonObject &preset)
   return endpoint;
 }
 
+QJsonObject reasoningEffortBinding(const QJsonObject &row)
+{
+  QJsonObject binding;
+  for(const char *field : {"preset", "api_key_env", "command", "agent_env"})
+  {
+    const QString key = QString::fromLatin1(field);
+    binding[key] = row.value(key);
+  }
+  QJsonObject options = row.value(QStringLiteral("options")).toObject();
+  // Request content and output limits do not affect model effort discovery.
+  options.remove(QStringLiteral("image_input"));
+  options.remove(QStringLiteral("max_output_tokens"));
+  binding[QStringLiteral("options")] = options;
+  const QJsonObject preset = presetFor(row.value(QStringLiteral("preset")).toString());
+  binding[QStringLiteral("endpoint")] = endpointFor(row, preset);
+  return binding;
+}
+
+void applyCachedReasoningEfforts(QJsonObject &row, const QJsonObject &cache)
+{
+  // Profile rows are read by older AgentHosts that reject unknown fields. Keep GUI hints in
+  // the document-level cache and discard them when the effective connection changes.
+  const QString field = QStringLiteral("model_reasoning_efforts");
+  row.remove(field);
+  const QJsonObject entry = cache.value(row.value(QStringLiteral("id")).toString()).toObject();
+  if(entry.value(QStringLiteral("binding")).toObject() == reasoningEffortBinding(row))
+    row[field] = entry.value(QStringLiteral("efforts"));
+}
+
 QString validate(QJsonObject &row)
 {
   const QString id = row.value(QStringLiteral("id")).toString();
@@ -160,6 +197,37 @@ QString validate(QJsonObject &row)
   const bool api = preset.value(QStringLiteral("kind")).toString() == QStringLiteral("model");
   if(api && model.isEmpty())
     return invalidSettings(QStringLiteral("model"));
+  // Capability hints are optional. An older profile or a malformed hint must still load.
+  const QString reasoningField = QStringLiteral("model_reasoning_efforts");
+  const QJsonObject rawEfforts = row.value(reasoningField).toObject();
+  QJsonObject cleanEfforts;
+  static const QRegularExpression effortId(QStringLiteral("^[^\\x00-\\x1f\\x7f]{1,128}$"));
+  for(auto it = rawEfforts.constBegin(); it != rawEfforts.constEnd(); ++it)
+  {
+    if(!models.contains(it.key()) && !(models.isEmpty() && !api && it.key().isEmpty()))
+      continue;
+    if(!it.value().isArray() || it.value().toArray().size() > 32)
+      continue;
+    QJsonArray efforts;
+    bool valid = true;
+    for(const QJsonValue &value : it.value().toArray())
+    {
+      const QString effort = value.toString();
+      if(effort != effort.trimmed() || !effortId.match(effort).hasMatch())
+      {
+        valid = false;
+        break;
+      }
+      if(!efforts.contains(effort))
+        efforts.append(effort);
+    }
+    if(valid)
+      cleanEfforts[it.key()] = efforts;
+  }
+  if(cleanEfforts.isEmpty())
+    row.remove(reasoningField);
+  else
+    row[reasoningField] = cleanEfforts;
   QString keyEnv = row.value(QStringLiteral("api_key_env")).toString();
   if(keyEnv.isEmpty())
     keyEnv = preset.value(QStringLiteral("apiKeyEnv")).toString();
@@ -245,6 +313,8 @@ QJsonObject wireProfile(QJsonObject row, const QString &active)
   wire[QStringLiteral("active")] = row.value(QStringLiteral("id")).toString() == active;
   wire[QStringLiteral("defaultModel")] = row.value(QStringLiteral("default_model"));
   wire[QStringLiteral("modelContextWindows")] = row.value(QStringLiteral("model_context_windows"));
+  wire[QStringLiteral("modelReasoningEfforts")] =
+      row.value(QStringLiteral("model_reasoning_efforts")).toObject();
   wire[QStringLiteral("baseUrl")] = row.value(QStringLiteral("base_url"));
   wire[QStringLiteral("endpoint")] = endpointFor(row, preset);
   if(!row.value(QStringLiteral("api_key_env")).toString().isEmpty())
@@ -525,6 +595,36 @@ QJsonArray AIConfiguration::providerPresets()
   return catalog().value(QStringLiteral("presets")).toArray();
 }
 
+bool AIConfiguration::supportsImageInputOption(const QJsonObject &preset)
+{
+  const QString protocol = preset.value(QStringLiteral("protocol")).toString();
+  return protocol == QStringLiteral("openai-chat") || protocol == QStringLiteral("openai-responses") ||
+         protocol == QStringLiteral("azure-openai");
+}
+
+bool AIConfiguration::supportsMaximumOutputTokens(const QJsonObject &preset, const QString &baseUrl)
+{
+  if(!preset.value(QStringLiteral("supportsMaxOutputTokens")).toBool())
+    return false;
+  QString address = baseUrl.trimmed();
+  if(address.isEmpty())
+    return true;
+
+  const QString defaultAddress = preset.value(QStringLiteral("baseUrl")).toString();
+  if(preset.value(QStringLiteral("protocol")).toString() == QStringLiteral("google-genai"))
+  {
+    while(address.endsWith(QLatin1Char('/')))
+      address.chop(1);
+    return address == defaultAddress;
+  }
+
+  // A custom gateway may accept a different request field from the preset's provider.
+  const QUrl vendor(defaultAddress);
+  const QUrl endpoint(address, QUrl::StrictMode);
+  return endpoint.isValid() && !vendor.host().isEmpty() && endpoint.scheme() == vendor.scheme() &&
+         endpoint.host() == vendor.host() && endpoint.port(443) == vendor.port(443);
+}
+
 bool AIConfiguration::handles(const QStringList &arguments)
 {
   if(arguments.size() < 2 || arguments[0] != QStringLiteral("profile"))
@@ -533,6 +633,22 @@ bool AIConfiguration::handles(const QStringList &arguments)
                       QStringLiteral("select"), QStringLiteral("remove"),
                       QStringLiteral("credential")})
       .contains(arguments[1]);
+}
+
+
+static void appendProfileDiagnostic(const QString &id, const QString &error)
+{
+  const QString appdata =
+      QProcessEnvironment::systemEnvironment().value(QStringLiteral("APPDATA"));
+  if(appdata.isEmpty())
+    return;
+  QDir().mkpath(QDir(appdata).filePath(QStringLiteral("BreadUltra")));
+  QFile file(QDir(appdata).filePath(QStringLiteral("BreadUltra/ai_diagnostics.log")));
+  if(!file.open(QIODevice::Append | QIODevice::Text))
+    return;
+  file.write(QStringLiteral("%1	%2	%3\n")
+                 .arg(QDateTime::currentDateTime().toString(Qt::ISODate), id, error)
+                 .toUtf8());
 }
 
 AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, const QByteArray &input)
@@ -559,6 +675,8 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
     return reply;
   QJsonArray rows = document.value(QStringLiteral("profiles")).toArray();
   QString active = document.value(QStringLiteral("activeProfile")).toString();
+  const QString cacheField = QStringLiteral("modelReasoningEffortsByProfile");
+  QJsonObject effortCache = document.value(cacheField).toObject();
   QJsonDocument result;
   if(verb == QStringLiteral("list"))
   {
@@ -569,11 +687,15 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
       const QJsonObject existing = entry.toObject();
       for(auto it = existing.begin(); it != existing.end(); ++it)
         row[it.key()] = it.value();
+      applyCachedReasoningEfforts(row, effortCache);
       const QString error = validate(row);
       if(!error.isEmpty())
       {
+        // One damaged record must not hide the remaining connections. Keep the diagnostic
+        // visible for repair, skip the bad row, and return the rest.
+        appendProfileDiagnostic(row.value(QStringLiteral("id")).toString(), error);
         reply.diagnostic = error;
-        return reply;
+        continue;
       }
       wire.append(wireProfile(row, active));
     }
@@ -620,9 +742,11 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
       for(auto it = existing.begin(); it != existing.end(); ++it)
         row[it.key()] = it.value();
     }
+    applyCachedReasoningEfforts(row, effortCache);
     if(verb == QStringLiteral("remove"))
     {
       rows.removeAt(index);
+      effortCache.remove(id);
       if(active == id)
         active =
             rows.isEmpty() ? QString() : rows[0].toObject().value(QStringLiteral("id")).toString();
@@ -641,6 +765,9 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
         row[QStringLiteral("title")] = previous.value(QStringLiteral("title"));
       }
       QJsonArray models, capabilities;
+      QJsonDocument fetchedEfforts;
+      bool imageInputChanged = false;
+      bool outputTokenLimitChanged = false;
       // Qt 5.9 can invalidate a nested object's binary offsets when the owning row is edited.
       // Give options independent storage before changing the row and reinserting it.
       QJsonObject options =
@@ -680,10 +807,51 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
           }
           row[QStringLiteral("command")] = command.array();
         }
+        else if(flag == QStringLiteral("--model-reasoning-efforts-json"))
+        {
+          fetchedEfforts = QJsonDocument::fromJson(value.toUtf8());
+          if(!fetchedEfforts.isObject())
+          {
+            reply.diagnostic = invalidSettings(QStringLiteral("model_reasoning_efforts"));
+            return reply;
+          }
+        }
         else if(flag == QStringLiteral("--option"))
         {
           const QString key = value.section(QLatin1Char('='), 0, 0);
           const QString setting = value.mid(key.size() + 1);
+          if(key == QStringLiteral("image_input"))
+          {
+            imageInputChanged = true;
+            if(setting.isEmpty() && value.contains(QLatin1Char('=')))
+              options.remove(key);
+            else if(setting == QStringLiteral("true") || setting == QStringLiteral("false"))
+              options[key] = setting == QStringLiteral("true");
+            else
+            {
+              reply.diagnostic = invalidSettings(key);
+              return reply;
+            }
+            continue;
+          }
+          if(key == QStringLiteral("max_output_tokens"))
+          {
+            outputTokenLimitChanged = true;
+            if(setting.isEmpty() && value.contains(QLatin1Char('=')))
+              options.remove(key);
+            else
+            {
+              bool ok = false;
+              const int tokens = setting.toInt(&ok);
+              if(!ok || tokens < 1 || tokens > MaximumOutputTokens)
+              {
+                reply.diagnostic = invalidSettings(key);
+                return reply;
+              }
+              options[key] = tokens;
+            }
+            continue;
+          }
           if(!QStringList({QStringLiteral("api_version"), QStringLiteral("project"),
                            QStringLiteral("location"), QStringLiteral("subscription_auth_flow"),
                            QStringLiteral("allow_unsandboxed_agent")})
@@ -714,9 +882,27 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
             row[QStringLiteral("model")] = value;
         }
       }
+      if(imageInputChanged &&
+         !supportsImageInputOption(presetFor(row.value(QStringLiteral("preset")).toString())))
+      {
+        reply.diagnostic = invalidSettings(QStringLiteral("image_input"));
+        return reply;
+      }
+      if(outputTokenLimitChanged && options.contains(QStringLiteral("max_output_tokens")) &&
+         !supportsMaximumOutputTokens(presetFor(row.value(QStringLiteral("preset")).toString()),
+                                      row.value(QStringLiteral("base_url")).toString()))
+      {
+        reply.diagnostic = invalidSettings(QStringLiteral("max_output_tokens"));
+        return reply;
+      }
       // An empty model selection on a subscription deliberately clears the prior selection.
       row[QStringLiteral("models")] = models;
       row[QStringLiteral("options")] = options;
+      const QString reasoningField = QStringLiteral("model_reasoning_efforts");
+      if(fetchedEfforts.isObject())
+        row[reasoningField] = fetchedEfforts.object();
+      else if(reasoningEffortBinding(previous) != reasoningEffortBinding(row))
+        row.remove(reasoningField);
       if(!capabilities.isEmpty())
         row[QStringLiteral("probed_capabilities")] = capabilities;
       reply.diagnostic = validate(row);
@@ -730,16 +916,27 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
         if(!credential(QStringLiteral("delete"), id, QByteArray(), ignored, reply.diagnostic))
           return reply;
       }
-      if(index >= 0)
-        rows[index] = row;
+      QJsonObject stored = row;
+      const QJsonObject efforts = stored.take(reasoningField).toObject();
+      if(efforts.isEmpty())
+        effortCache.remove(id);
       else
-        rows.append(row);
+        effortCache[id] = QJsonObject{{QStringLiteral("binding"), reasoningEffortBinding(stored)},
+                                      {QStringLiteral("efforts"), efforts}};
+      if(index >= 0)
+        rows[index] = stored;
+      else
+        rows.append(stored);
       if(active.isEmpty())
         active = id;
     }
     document[QStringLiteral("schema")] = QStringLiteral("replaylab-ai-profiles/v2");
     document[QStringLiteral("profiles")] = rows;
     document[QStringLiteral("activeProfile")] = active;
+    if(effortCache.isEmpty())
+      document.remove(cacheField);
+    else
+      document[cacheField] = effortCache;
     QSaveFile file(configurationPath());
     const QByteArray bytes = QJsonDocument(document).toJson();
     if(!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())

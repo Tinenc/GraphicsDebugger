@@ -102,8 +102,9 @@ int main(int argc, char **argv) {
   QPushButton *add=nullptr;
   for(auto *button:panel.findChildren<QPushButton *>())
     if(button->text()=="Add to conversation") add=button;
-  add->click();result["failedAcceptRetainsCanvas"]=!closed && canvas->marks.size()==2;
-  mayAccept=true;add->click();
+  result["failedAcceptRetainsCanvas"]=!panel.CommitMarks() && !closed && canvas->marks.size()==2;
+  mayAccept=true;
+  result["directCommitSucceeds"]=panel.CommitMarks();
   result["acceptPinsIdentity"]=closed && acceptedContext["capture"].toObject()["eventId"]==77;
   result["acceptIncludesVectors"]=acceptedContext["annotation"].toObject()["strokes"].toArray()==strokes;
   result["acceptIncludesBothImages"]=acceptedOriginal==original && acceptedMarked!=original;
@@ -112,7 +113,11 @@ int main(int argc, char **argv) {
     panel.render(&preview);preview.save(QString::fromLocal8Bit(argv[2]));
   }
   canvas->clear();result["clearWorks"]=canvas->marks.isEmpty();
+  closed=false;acceptedContext={};
+  result["emptyCommitDoesNotCreateAttachments"]=panel.CommitMarks() && !closed &&
+      acceptedContext.isEmpty();
   canvas->restore(true);result["clearUndoWorks"]=canvas->strokes()==strokes;
+  add->click();result["manualAddStillCommits"]=closed && !acceptedContext.isEmpty();
   canvas->clear();
   drag(MarkTool::Pen,.1,.5,.9,.5);
   canvas->eraserWidth=40;

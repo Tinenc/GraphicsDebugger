@@ -158,6 +158,65 @@ def test_parser_exposes_secret_safe_model_discovery_and_auth_commands() -> None:
     assert login.start_gated is True
 
 
+@pytest.mark.asyncio
+async def test_fetch_models_returns_native_reasoning_choices_in_the_existing_request(tmp_path, monkeypatch):
+    import replaylab_agent.cli as cli
+
+    calls = []
+    emitted = []
+    monkeypatch.setattr(cli, "_print_machine_json", emitted.append)
+
+    async def discover(profile, **kwargs):
+        calls.append(profile.endpoint)
+        return profile.endpoint, ["gpt-5.4", "gpt-4.1"], []
+
+    monkeypatch.setattr(cli, "discover_models", discover)
+    args = _parser().parse_args(["profile", "discover-models", "--preset", "openai", "--json"])
+    assert await cli._models_command(args, ProfileStore(tmp_path / "profiles.json")) == 0
+    assert calls == ["https://api.openai.com/v1"]
+    assert emitted[-1]["modelReasoningEfforts"] == {
+        "gpt-5.4": ["none", "low", "medium", "high", "xhigh"], "gpt-4.1": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_codex_models_reuses_catalog_and_preserves_unknown_rows(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import replaylab_agent.cli as cli
+
+    calls = []
+    emitted = []
+    store = ProfileStore(tmp_path / "profiles.json")
+    store.add(Profile("codex", "codex"))
+    monkeypatch.setattr(cli, "_print_machine_json", emitted.append)
+
+    class Remote:
+        async def list_models(self, *, include_hidden):
+            calls.append(include_hidden)
+            return [
+                {"id": "reasoning", "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low"}, {"reasoningEffort": "ultra"},
+                    {"reasoningEffort": "ultra"}, {"reasoningEffort": " malformed"},
+                ]},
+                {"id": "unsupported", "supportedReasoningEfforts": []},
+                {"id": "unknown"},
+                {"id": "malformed", "supportedReasoningEfforts": [{"other": "value"}]},
+            ]
+
+    @asynccontextmanager
+    async def connector(profile, *, timeout):
+        assert profile.id == "codex" and timeout == 15
+        yield Remote()
+
+    monkeypatch.setattr(cli, "_codex_connector", connector)
+    args = _parser().parse_args(["profile", "discover-models", "--profile", "codex", "--json"])
+    assert await cli._models_command(args, store) == 0
+    assert calls == [False]
+    assert emitted[-1]["models"] == ["reasoning", "unsupported", "unknown", "malformed"]
+    assert emitted[-1]["modelReasoningEfforts"] == {"reasoning": ["low", "ultra"], "unsupported": []}
+
+
 def test_profile_machine_commands_round_trip_subscription_auth_flow(
     tmp_path, monkeypatch
 ) -> None:

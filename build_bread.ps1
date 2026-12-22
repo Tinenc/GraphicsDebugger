@@ -24,6 +24,10 @@ function Script([string]$Path, [string[]]$Arguments) {
 function CopyTree([string]$Source, [string]$Destination) {
     Checked $script:buildPython @((Join-Path $packaging 'build_fs.py'),'copy','--source',$Source,'--destination',$Destination)
 }
+function MsBuildDir([string]$Path) {
+    $d = $Path.TrimEnd('\','/') + '\'
+    if ($d.Contains(' ')) { $d + '\' } else { $d }
+}
 # This entry point creates a local Development installation. It does not package,
 # publish, change Git history, kill processes, or replace a running installation.
 $active = @(Get-Process | Where-Object {
@@ -57,11 +61,19 @@ try {
             'qrenderdoc\Code\pyrenderdoc\qrenderdoc_module.vcxproj')) {
             Checked $msbuild @((Join-Path $repo $project),'/m:2','/t:Build','/nr:false','/nologo','/v:minimal',
                 '/p:Configuration=Development','/p:Platform=x64','/p:ReplayOptimizeDevelopment=true',
-                "/p:SolutionDir=$repo\", "/p:OutDir=$app\",'/p:SkipReplayLabRuntime=true')
+                ('/p:SolutionDir=' + (MsBuildDir $repo)), ('/p:OutDir=' + (MsBuildDir $app)), '/p:SkipReplayLabRuntime=true')
         }
         New-Item -ItemType Directory -Force -Path (Join-Path $app 'pymodules') | Out-Null
         foreach ($binding in @('renderdoc.pyd','qrenderdoc.pyd')) {
             Copy-Item -LiteralPath (Join-Path $app $binding) -Destination (Join-Path $app ('pymodules\'+$binding)) -Force
+        }
+        $x86App = Join-Path $app 'x86'
+        New-Item -ItemType Directory -Force -Path $x86App | Out-Null
+        foreach ($project in @('renderdoc\renderdoc.vcxproj','renderdoc\renderdoc_no_export.vcxproj',
+            'renderdoccmd\renderdoccmd.vcxproj','renderdocshim\renderdocshim.vcxproj')) {
+            Checked $msbuild @((Join-Path $repo $project),'/m:2','/t:Build','/nr:false','/nologo','/v:minimal',
+                '/p:Configuration=Development','/p:Platform=Win32','/p:ReplayOptimizeDevelopment=true',
+                ('/p:SolutionDir=' + (MsBuildDir $repo)), ('/p:OutDir=' + (MsBuildDir $x86App)), '/p:SkipReplayLabRuntime=true')
         }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $app 'qTinecmaTool.exe'))) { throw 'qTinecmaTool.exe was not built.' }
