@@ -77,6 +77,12 @@ def test_catalog_exposes_configuration_and_authentication_ui_semantics() -> None
     assert get_preset("copilot-acp").supports_model_discovery is False
 
 
+def test_only_verified_direct_presets_offer_a_maximum_output_limit() -> None:
+    supported = {preset.id for preset in PRESETS if preset.supports_max_output_tokens}
+    assert supported == {"openai", "anthropic", "gemini", "vertex"}
+    assert all(get_preset(preset_id).kind == "model" for preset_id in supported)
+
+
 @pytest.mark.parametrize(
     ("preset_id", "agent_command", "login_command", "login_mode"),
     [

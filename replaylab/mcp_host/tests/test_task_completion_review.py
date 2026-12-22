@@ -88,6 +88,21 @@ def test_legacy_visual_registration_does_not_rewrite_old_review_contract(tmp_pat
     assert store.task_review_state()['fresh']
 
 
+def test_visual_review_cannot_complete_before_the_reply_is_published(tmp_path):
+    store = _store(tmp_path)
+    store.begin_task_review(hashlib.sha256(b"marked effect").hexdigest(), marked_render_target=True)
+    assessment = dict(visual_review="Checked the comparison and diagram in a working file.")
+    with pytest.raises(ValueError, match="no published reply"):
+        store.record_task_review("complete", _criteria(), [], [], **assessment)
+    assert not store.task_review_state()["fresh"]
+
+    store.record_task_review("blocked", _criteria("blocked"), [], [],
+                             blocker="The provider cannot publish the comparison.", **assessment)
+    store.register_reply_visual("c" * 64, presentation={"cards": [{"type": "compare"}]})
+    store.record_task_review("complete", _criteria(), [], [], **assessment)
+    assert store.task_review_state()["review"]["visualReview"]["visualId"] == "c" * 64
+
+
 def test_frame_diagram_quality_cannot_be_overruled_by_self_review(tmp_path):
     store = _store(tmp_path)
     receipt = {"schema": "bread-frame-render-flow-publication/v1", "flowId": "flow-test",

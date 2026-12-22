@@ -81,6 +81,49 @@ def test_vision_opt_in_controls_both_transport_and_model_middleware(tmp_path):
         session._output_store.close()
 
 
+@pytest.mark.parametrize(("preset", "endpoint", "model", "options", "enabled"), [
+    ("deepseek", "", "", {}, True),
+    ("deepseek", "", "deepseek-v4-flash", {}, True),
+    ("deepseek", "", "deepseek-v4-flash-vision-exp", {}, True),
+    ("custom-openai", "https://api.deepseek.com/v1/chat/completions", "deepseek-flash", {}, True),
+    ("deepseek", "", "deepseek-flash", {"image_input": False}, False),
+    ("deepseek", "", "deepseek-v4-pro", {}, False),
+    ("deepseek", "", "deepseek-flash-unknown", {}, False),
+    ("deepseek", "https://api.deepseek.com.example.org/v1", "deepseek-flash", {}, False),
+    ("deepseek", "https://api.deepseek.com:8443", "deepseek-flash", {}, False),
+    ("deepseek", "https://gateway.invalid", "deepseek-flash", {"image_input": True}, True),
+])
+def test_capture_image_uses_the_selected_model_on_the_official_endpoint(
+    tmp_path, preset, endpoint, model, options, enabled,
+):
+    from replaylab_agent.agent_contracts import RunRequest
+    from replaylab_agent.deep_engine import BreadMCPTools, _DeepRun, _mcp_result_payload
+    from replaylab_agent.profiles import Profile
+
+    profile = Profile(
+        id="ds", preset=preset, base_url=endpoint, model="deepseek-flash", options=options,
+        models=["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp",
+                "deepseek-v4-pro", "deepseek-flash-unknown"],
+    )
+    request = RunRequest("Inspect draw 9", profile, "test-image", model=model)
+    session = BreadMCPTools(request, SimpleNamespace(), tmp_path)
+    run = _DeepRun.__new__(_DeepRun)
+    run.request = request
+    image = SimpleNamespace(type="image", mimeType="image/png", data=base64.b64encode(b"frame").decode())
+    try:
+        assert bool(run._tool_image_middleware()) is enabled
+        payload = _mcp_result_payload(
+            SimpleNamespace(content=[image], isError=False), session._protocol, "capture_draw_image",
+            image_input=session._image_input, chat_image_companion=session._chat_image_companion,
+        )
+        if enabled:
+            assert payload[1]["image_url"]["url"] == "data:image/png;base64," + image.data
+        else:
+            assert isinstance(payload, str) and "cannot carry image" in payload and image.data not in payload
+    finally:
+        session._output_store.close()
+
+
 def test_chat_companion_keeps_existing_byte_budget_and_rejects_documents():
     from replaylab_agent.tool_media import MAX_INLINE_ITEM_BYTES
     media=[{'kind':'image','mediaType':'image/png','base64':'eA==','byteSize':MAX_INLINE_ITEM_BYTES+1},

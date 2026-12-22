@@ -15,15 +15,18 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .. import native_vendor
-from ..errors import ConfigurationError, ConnectorError
+from ..errors import AuthenticationError, ConfigurationError, ConnectorError
 from ..process_env import (
     agent_command_argv,
+    antigravity_profile_has_login,
+    deepseek_harness_auth_source,
+    deepseek_harness_credential_state,
     ensure_cursor_profile_config,
     ensure_cursor_workspace,
     external_agent_environment,
@@ -31,7 +34,8 @@ from ..process_env import (
     resolve_known_vendor_executable,
 )
 from ..profiles import Profile
-from .acp import ACPConnector
+from ..reasoning_effort import advertised_reasoning_efforts, codex_model_reasoning_efforts
+from .acp import ACPConnector, _deepseek_harness_model_provider
 from .claude_auth import check_claude_auth_status
 from .codex_app_server import CodexAppServerConnector
 
@@ -40,6 +44,8 @@ EventSink = Callable[[dict[str, Any]], None]
 _MAX_CAPTURED_OUTPUT_BYTES = 1024 * 1024
 _MAX_CAPTURED_LINE_BYTES = 64 * 1024
 _MAX_MODELS = 200
+_DEEPSEEK_LOGIN_POLL_SECONDS = 0.25
+_DEEPSEEK_LOGIN_SETTLE_SECONDS = 0.75
 _POST_EXIT_DRAIN_SECONDS = 1.0
 _WORKSPACE_DELETE_RETRY_DELAYS = (0.05, 0.10, 0.20, 0.40)
 _WORKSPACE_TRANSIENT_WINERRORS = frozenset({5, 32, 33, 145})
@@ -70,6 +76,8 @@ class SubscriptionResult:
     terminal_opened: bool = False
     message_id: str = ""
     message_args: tuple[str, ...] = ()
+    model_reasoning_efforts: dict[str, list[str]] = field(default_factory=dict)
+    account_email: str = field(default="", repr=False)
 
 
 class _SubscriptionWorkspaceOwner:
@@ -250,71 +258,120 @@ class SubscriptionBackend:
             profile = self._resolved_profile()
             if profile.provider.protocol == "codex-app-server":
                 return await self._test_codex(profile, cancel)
-            if profile.options.get("allow_unsandboxed_agent") is not True:
-                raise ConfigurationError(
-                    "ACP connection testing requires allow_unsandboxed_agent=true for this trusted CLI"
-                )
-            if profile.preset == "claude-code-acp":
-                account = await _await_or_cancel(
-                    check_claude_auth_status(
-                        profile, environ=self.environ, timeout=min(self.timeout, 15.0),
-                        cwd=self.workspace),
-                    cancel,
-                )
-                if not account.logged_in:
-                    return SubscriptionResult(
-                        False, message=account.detail, message_id=account.message_id,
-                        message_args=account.message_args,
-                    )
-            connector = self._acp_factory(
-                profile, self.timeout, self._environment(profile)
-            )
-            details = await _await_or_cancel(connector.test_connection(), cancel)
-            models = _bounded_models(details.get("models", []))
-            if profile.preset == "claude-code-acp":
-                message = "Claude sign-in status and ACP session handshake succeeded without sending a prompt."
-                message_id = "subscription.claude-sign-in-test-succeeded"
-                message_args = ()
-            elif models:
-                message = (
-                    "ACP initialize/session handshake succeeded without sending a prompt; "
-                    f"the session exposed {len(models)} model choice(s)."
-                )
-                message_id = "subscription.acp-test-models"
-                message_args = (str(len(models)),)
-            else:
-                message = (
-                    "ACP initialize/session handshake succeeded without sending a prompt. "
-                    "This Agent did not expose a standard model list; leave the model unset to "
-                    "use its configured default, or enter an exact model only if that CLI "
-                    "supports ACP model selection."
-                )
-                message_id = "subscription.acp-test-no-models"
-                message_args = ()
-            return SubscriptionResult(
-                True,
-                tuple(models),
-                message=message,
-                message_id=message_id,
-                message_args=message_args,
-            )
+            return await self._test_acp(profile, cancel)
         finally:
             self.close()
 
-    async def connect(self, flow: str, cancel: asyncio.Event) -> SubscriptionResult:
+    async def _test_acp(
+        self, profile: Profile, cancel: asyncio.Event
+    ) -> SubscriptionResult:
+        if profile.options.get("allow_unsandboxed_agent") is not True:
+            raise ConfigurationError(
+                "ACP connection testing requires allow_unsandboxed_agent=true for this trusted CLI"
+            )
+        if profile.preset == "claude-code-acp":
+            account = await _await_or_cancel(
+                check_claude_auth_status(
+                    profile, environ=self.environ, timeout=min(self.timeout, 15.0),
+                    cwd=self.workspace),
+                cancel,
+            )
+            if not account.logged_in:
+                return SubscriptionResult(
+                    False, message=account.detail, message_id=account.message_id,
+                    message_args=account.message_args,
+                )
+        environment = self._environment(profile)
+        if profile.preset == "antigravity-acp" and not antigravity_profile_has_login(environment):
+            return SubscriptionResult(
+                False,
+                message="Sign in to this connection with an updated Antigravity CLI to save its own account.",
+                message_id="subscription.antigravity-profile-sign-in-required",
+            )
+        auth_source = ""
+        if profile.preset == "deepseek-harness-acp":
+            auth_source = deepseek_harness_auth_source(environment)
+            # The ACP handshake itself is credential-independent. Do not give a
+            # fresh DeepSeek Harness profile the wizard's signed-in state.
+            if not auth_source:
+                return SubscriptionResult(
+                    False,
+                    message="Configure DeepSeek access in the connection wizard before testing.",
+                    message_id="subscription.deepseek-harness-setup-required",
+                )
+        connector = self._acp_factory(profile, self.timeout, environment)
+        details = await _await_or_cancel(connector.test_connection(preload_model_reasoning=True), cancel)
+        models = _bounded_models(details.get("models", []))
+        if auth_source == "account":
+            models = [model for model in models if _deepseek_harness_model_provider(model) != "deepseek-official"]
+            if not any(_deepseek_harness_model_provider(model) == "deepseek-account" for model in models):
+                return SubscriptionResult(
+                    False,
+                    message="DeepSeek signed in, but Harness did not return any account models.",
+                    message_id="subscription.deepseek-harness-account-models-unavailable",
+                )
+        advertised_efforts = details.get("modelReasoningEfforts")
+        model_reasoning_efforts = {
+            model: advertised_reasoning_efforts(advertised_efforts[model])
+            for model in (models or [""])
+            if isinstance(advertised_efforts, dict) and isinstance(advertised_efforts.get(model), list)
+        }
+        if profile.preset == "claude-code-acp":
+            message = "Claude sign-in status and ACP session handshake succeeded without sending a prompt."
+            message_id = "subscription.claude-sign-in-test-succeeded"
+            message_args = ()
+        elif models:
+            message = (
+                "ACP initialize/session handshake succeeded without sending a prompt; "
+                f"the session exposed {len(models)} model choice(s)."
+            )
+            message_id = "subscription.acp-test-models"
+            message_args = (str(len(models)),)
+        else:
+            message = (
+                "ACP initialize/session handshake succeeded without sending a prompt. "
+                "This Agent did not expose a standard model list; leave the model unset to "
+                "use its configured default, or enter an exact model only if that CLI "
+                "supports ACP model selection."
+            )
+            message_id = "subscription.acp-test-no-models"
+            message_args = ()
+        return SubscriptionResult(
+            True,
+            tuple(models),
+            message=message,
+            message_id=message_id,
+            message_args=message_args,
+            model_reasoning_efforts=model_reasoning_efforts,
+        )
+
+    async def connect(
+        self, flow: str, cancel: asyncio.Event, *, reauthenticate: bool = False
+    ) -> SubscriptionResult:
         try:
             if flow not in {"browser", "device"}:
                 raise ConfigurationError("subscription flow must be browser or device")
             profile = self._resolved_profile()
             mode = profile.provider.subscription_login_mode
             if profile.provider.protocol == "codex-app-server":
-                return await self._connect_codex(profile, flow, cancel)
+                return await self._connect_codex(profile, flow, cancel, reauthenticate)
+            if reauthenticate and mode == "none":
+                raise ConfigurationError("this subscription preset has no managed login flow")
             if profile.options.get("allow_unsandboxed_agent") is not True:
                 raise ConfigurationError(
                     "ACP connection requires allow_unsandboxed_agent=true for this trusted CLI"
                 )
+            if not reauthenticate and profile.preset in {"antigravity-acp", "deepseek-harness-acp"}:
+                try:
+                    existing = await self._test_acp(profile, cancel)
+                except AuthenticationError:
+                    existing = None
+                if existing is not None and existing.authenticated:
+                    return existing
             terminal_opened = False
-            if mode == "captured":
+            if profile.preset == "deepseek-harness-acp":
+                await self._run_deepseek_harness_login(profile, cancel)
+            elif mode == "captured":
                 await self._run_captured_login(profile, flow, cancel)
             elif mode == "terminal":
                 terminal_opened = True
@@ -329,16 +386,8 @@ class SubscriptionBackend:
                 )
             else:
                 raise ConfigurationError("this subscription preset has no supported login flow")
-            tested = await self.test(cancel)
-            return SubscriptionResult(
-                tested.authenticated,
-                tested.models,
-                tested.account,
-                tested.message,
-                terminal_opened,
-                tested.message_id,
-                tested.message_args,
-            )
+            tested = await self._test_acp(profile, cancel)
+            return replace(tested, terminal_opened=terminal_opened)
         finally:
             self.close()
 
@@ -365,17 +414,23 @@ class SubscriptionBackend:
                 _account_summary(account),
                 "Codex account and model catalog are available.",
                 message_id="subscription.codex-account-ready",
+                model_reasoning_efforts=codex_model_reasoning_efforts(details, models),
+                account_email=_codex_account_email(account),
             )
 
     async def _connect_codex(
-        self, profile: Profile, flow: str, cancel: asyncio.Event
+        self, profile: Profile, flow: str, cancel: asyncio.Event, reauthenticate: bool
     ) -> SubscriptionResult:
         connector = self._codex_factory(
             profile, self.timeout, self._environment(profile)
         )
         async with connector:
-            account_result = await _await_or_cancel(connector.account_read(), cancel)
-            account = account_result.get("account")
+            # Managed login replaces the stored account on successful OAuth. Keep the previous
+            # account in place while the user decides whether to complete a new sign-in.
+            account = None
+            if not reauthenticate:
+                account_result = await _await_or_cancel(connector.account_read(), cancel)
+                account = account_result.get("account")
             if not isinstance(account, dict) or not account:
                 started = await _await_or_cancel(connector.login_start(flow=flow), cancel)
                 auth_url = started.get("authUrl", started.get("verificationUrl", ""))
@@ -439,12 +494,15 @@ class SubscriptionBackend:
                     message_id="subscription.codex-account-unauthenticated",
                 )
             details = await _await_or_cancel(connector.list_models(), cancel)
+            models = _model_ids(details)
             return SubscriptionResult(
                 True,
-                tuple(_model_ids(details)),
+                tuple(models),
                 _account_summary(account),
                 "Codex sign-in and model catalog test succeeded.",
                 message_id="subscription.codex-sign-in-test-succeeded",
+                model_reasoning_efforts=codex_model_reasoning_efforts(details, models),
+                account_email=_codex_account_email(account),
             )
 
     async def _run_captured_login(
@@ -521,6 +579,58 @@ class SubscriptionBackend:
             "loginCompleted",
             "completed",
             f"{profile.provider.title} login command completed; testing ACP now.",
+            messageId="subscription.acp-login-completed",
+            messageArgs=[profile.provider.title],
+            authenticated=None,
+        )
+
+    async def _run_deepseek_harness_login(self, profile: Profile, cancel: asyncio.Event) -> None:
+        if cancel.is_set():
+            raise SubscriptionCancelled("DeepSeek Harness browser setup cancelled")
+        login = profile.provider.subscription_login
+        if not login:
+            raise ConfigurationError("the provider catalog has no DeepSeek browser setup command")
+        resolved = resolve_known_vendor_executable(profile.preset, login[0], environ=self.environ)
+        if not resolved:
+            raise ConnectorError(profile.provider.install_hint or "provider CLI is missing")
+        environment = self._environment(profile)
+        # Web setup must wait for credentials written to this connection, even
+        # when a legacy environment-only API key is available for ordinary runs.
+        environment.pop("DEEPSEEK_API_KEY", None)
+        previous_credential = deepseek_harness_credential_state(environment)
+        kwargs: dict[str, Any] = {
+            "cwd": str(self.workspace),
+            "env": environment,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            process = self._popen_factory([resolved, *login[1:]], **kwargs)
+        except OSError as exc:
+            raise ConnectorError(f"cannot start DeepSeek Harness browser setup: {exc}") from exc
+        try:
+            self.event(
+                "loginStarted",
+                "waitingForUser",
+                "Complete DeepSeek sign-in or save an API key in the browser. Bread AI will test the connection automatically.",
+                messageId="subscription.deepseek-harness-web-waiting",
+                messageArgs=[],
+            )
+            await _wait_deepseek_harness_credential(
+                process, cancel, environment, previous_credential, timeout=self.timeout,
+            )
+        finally:
+            await asyncio.to_thread(_terminate_popen_tree, process)
+        self.event(
+            "loginCompleted",
+            "completed",
+            "DeepSeek Harness credentials were saved; testing ACP now.",
             messageId="subscription.acp-login-completed",
             messageArgs=[profile.provider.title],
             authenticated=None,
@@ -654,6 +764,13 @@ def _account_summary(account: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(value, str) and 0 < len(value) <= 128:
             result[key] = value
     return result
+
+
+def _codex_account_email(account: Mapping[str, Any]) -> str:
+    """Use the provider's verified email only when the connection UI asks to display it."""
+
+    email = account.get("email")
+    return email if isinstance(email, str) and len(email) <= 320 and email.isprintable() else ""
 
 
 def _authorization_fields(text: str) -> tuple[str, str]:
@@ -1011,6 +1128,38 @@ async def _terminate_async_process_tree(process: asyncio.subprocess.Process) -> 
             process.kill()
     with contextlib.suppress(Exception):
         await asyncio.wait_for(process.wait(), timeout=5.0)
+
+
+async def _wait_deepseek_harness_credential(
+    process: subprocess.Popen[Any], cancel: asyncio.Event, environment: Mapping[str, str],
+    previous_credential: tuple[str, bytes] | None, *, timeout: float,
+) -> None:
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + timeout
+    observed = None
+    ready_at = 0.0
+    while True:
+        if cancel.is_set():
+            raise SubscriptionCancelled("DeepSeek Harness browser setup cancelled")
+        credential = deepseek_harness_credential_state(environment)
+        now = clock()
+        exit_code = process.poll()
+        if credential is not None and credential != previous_credential:
+            if credential != observed:
+                # The official setup writes credentials before completing its browser
+                # redirect. Leave it a short window to finish that response.
+                ready_at = now + _DEEPSEEK_LOGIN_SETTLE_SECONDS
+            if now >= ready_at or exit_code is not None:
+                return
+        elif exit_code is not None:
+            raise ConnectorError(f"DeepSeek Harness browser setup exited before credentials were saved ({exit_code})")
+        observed = credential
+        if now >= deadline:
+            raise ConnectorError("DeepSeek Harness browser setup timed out")
+        try:
+            await asyncio.wait_for(cancel.wait(), timeout=min(_DEEPSEEK_LOGIN_POLL_SECONDS, deadline - now))
+        except asyncio.TimeoutError:
+            pass
 
 
 async def _wait_popen(

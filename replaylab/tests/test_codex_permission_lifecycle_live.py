@@ -220,6 +220,7 @@ async def test_real_codex_named_permissions_survive_mcp_reload_and_followup(
         assert calls.count("mcpServerStatus/list") >= 3
         assert len(requests) == (3 if with_bread else 2) and all(path == "/v1/responses" for path, _ in requests)
         assert not any("node_repl" in name for name in seen_tools)
+        assert any(name.rsplit(".", 1)[-1] == "view_image" for name in seen_tools), seen_tools
         connector._verify_thread_read_scope(scopes[0], [str(owned)])
         if with_bread:
             assert "call_bread_review" in tool_outputs, (seen_tools, tool_outputs)

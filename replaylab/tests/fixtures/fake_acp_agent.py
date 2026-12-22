@@ -11,6 +11,37 @@ from acp.exceptions import RequestError
 
 
 class EchoAgent:
+    model = "fast"
+    effort = "low"
+    official_deepseek_model = '["deepseek-official","deepseek-v4-flash"]'
+    account_deepseek_model = '["deepseek-account","deepseek-flash"]'
+    account_catalog_loaded = False
+
+    def reasoning_config(self):
+        model_ids = ("fast", "advanced")
+        if "preload-reasoning" in sys.argv:
+            model_ids = ("fast", "unavailable", "unconfirmed", "fixed", *model_ids[1:])
+        elif "preload-deepseek" in sys.argv:
+            model_ids = (self.official_deepseek_model,)
+            if self.account_catalog_loaded:
+                model_ids += (self.account_deepseek_model,)
+        result = [
+            {
+                "type": "select", "category": "model", "id": "model", "name": "Model",
+                "currentValue": self.model,
+                "options": [{"value": value, "name": value} for value in model_ids],
+            },
+            {
+                "type": "select", "category": "thought_level", "id": "effort", "name": "Effort",
+                "currentValue": self.effort,
+                "options": [
+                    {"value": value, "name": value}
+                    for value in (("low", "max") if self.model == "advanced" else ("low",))
+                ],
+            },
+        ]
+        return result[:1] if self.model == "fixed" else result
+
     def on_connect(self, connection) -> None:
         self.connection = connection
 
@@ -33,6 +64,12 @@ class EchoAgent:
             await self.connection.ext_notification("codebuddy.ai/system_init", {"sessionId": "session-test"})
         if "no-mcp" in sys.argv:
             assert not mcp_servers
+            if "reasoning-options" in sys.argv:
+                if "preload-deepseek" in sys.argv:
+                    self.model = self.official_deepseek_model
+                return schema.NewSessionResponse.model_validate(
+                    {"sessionId": "session-test", "configOptions": self.reasoning_config()}
+                )
             return schema.NewSessionResponse(sessionId="session-test")
         assert mcp_servers and mcp_servers[0].name == "Bread"
         if "filtered" in sys.argv:
@@ -69,8 +106,35 @@ class EchoAgent:
                 assert private_value not in rendered
         return schema.NewSessionResponse(sessionId="session-test")
 
+    async def set_config_option(self, config_id, session_id, value, **kwargs):
+        assert "reasoning-options" in sys.argv and session_id == "session-test"
+        if config_id == "model":
+            if value == self.official_deepseek_model:
+                assert not self.account_catalog_loaded
+                self.account_catalog_loaded = True
+            if value == "unavailable":
+                raise RequestError.invalid_params()
+            if value != "unconfirmed":
+                self.model = value
+        else:
+            assert config_id == "effort" and self.model == "advanced" and value == "max"
+            self.effort = value
+        return schema.SetSessionConfigOptionResponse.model_validate(
+            {"configOptions": self.reasoning_config()}
+        )
+
     async def prompt(self, session_id, prompt, **kwargs):
         assert session_id == "session-test"
+        assert not {"preload-reasoning", "preload-deepseek"}.intersection(sys.argv)
+        if "reasoning-options" in sys.argv:
+            await self.connection.session_update(
+                session_id,
+                schema.AgentMessageChunk(
+                    content=text_block(f"{self.model}/{self.effort}"),
+                    sessionUpdate="agent_message_chunk",
+                ),
+            )
+            return PromptResponse(stopReason="end_turn")
         if "extension-notifications" in sys.argv:
             # SDK adds the wire '_' prefix and removes it before dispatching
             # to the client: _codebuddy.ai/command -> codebuddy.ai/command.

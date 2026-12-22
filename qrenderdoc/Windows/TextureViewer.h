@@ -185,12 +185,15 @@ public:
                                                    CompType typeCast, uint32_t anchorEID);
   void CloseRenderTargetHistory();
   void RenderTargetHistorySelectionChanged(uint32_t eventId);
-  void BeginAIAnnotation(const QJsonObject &captureBinding,
+  void BeginAIAnnotation(const QJsonObject &captureBinding, const QString &conversationId,
                          std::function<bool(const QImage &, const QImage &, const QJsonObject &)> accept,
                          std::function<void(const QString &)> error);
   bool MatchesAIAnnotation(const QJsonObject &context) const;
   void EditAIAnnotation(const QImage &original, const QString &title, const QJsonObject &context,
+                        const QString &conversationId,
                         std::function<bool(const QImage &, const QImage &, const QJsonObject &)> accept);
+  bool CommitAIAnnotation(const QString &conversationId);
+  void DiscardAIAnnotation(const QString &conversationId);
 
   // ICaptureViewer
   void OnCaptureLoaded() override;
@@ -276,6 +279,7 @@ protected:
 private:
   QStackedWidget *m_AIAnnotationStack = NULL;
   QPointer<AITextureAnnotation> m_AIAnnotation;
+  QString m_AIAnnotationConversation;
   uint64_t m_AIAnnotationSerial = 0;
   void CloseAIAnnotation();
   struct ViewRequest

@@ -250,6 +250,35 @@ def _process_deltas(start: Mapping[str, Any] | None, end: Mapping[str, Any] | No
     return deltas
 
 
+TRACE_ROTATE_BYTES = 8 * 1024 * 1024
+TRACE_KEEP_ARCHIVES = 1
+
+
+def _rotate_trace_if_needed(path: Path) -> None:
+    """Keep the memory trace bounded.
+
+    Every tool call appends two rows and heartbeats append more, so an
+    unbounded file grows to tens of megabytes over a long session and makes the
+    log readers on the GUI side progressively slower. Rotate once past the cap
+    and keep a single previous generation for post-mortem inspection.
+    """
+    try:
+        if path.stat().st_size < TRACE_ROTATE_BYTES:
+            return
+    except OSError:
+        return
+    for index in range(TRACE_KEEP_ARCHIVES, 0, -1):
+        older = path.with_suffix(path.suffix + f".{index}")
+        newer = path.with_suffix(path.suffix + f".{index - 1}") if index > 1 else path
+        try:
+            if older.exists():
+                older.unlink()
+            if newer.exists():
+                newer.replace(older)
+        except OSError:
+            continue
+
+
 def _append_trace(event: Mapping[str, Any]) -> None:
     global _LAST_TRACE_WRITE
     now = time.monotonic()
@@ -268,6 +297,7 @@ def _append_trace(event: Mapping[str, Any]) -> None:
         }
         line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
         with _TRACE_LOCK:
+            _rotate_trace_if_needed(path)
             with path.open("a", encoding="utf-8") as stream:
                 stream.write(line + "\n")
         _LAST_TRACE_WRITE = now

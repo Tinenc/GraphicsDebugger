@@ -120,6 +120,124 @@ int main(int argc, char **argv) {
     withCodeSecond.textList()==withCodeThird.textList()&&withCodeThird.textList()->itemNumber(withCodeThird)==2;
   numberedView.close();
 
+  AIConversationView hiddenView;
+  hiddenView.setAttribute(Qt::WA_DontShowOnScreen);
+  AIChatMessage hiddenMessage;
+  hiddenMessage.id="hidden";
+  hiddenMessage.role="assistant";
+  hiddenMessage.text="First version";
+  hiddenView.show();hiddenView.setMessages({hiddenMessage});spin(25);
+  auto *hiddenBrowser=hiddenView.findChild<QTextBrowser*>();
+  QPointer<QTextDocument> hiddenDocument=hiddenBrowser->document();
+  hiddenView.hide();
+  hiddenMessage.text="Intermediate version";
+  hiddenView.setMessages({hiddenMessage});spin(25);
+  hiddenMessage.text="Latest version";
+  hiddenView.setMessages({hiddenMessage});spin(25);
+  result["hiddenTranscriptDoesNotRebuild"]=hiddenBrowser->document()==hiddenDocument &&
+      hiddenBrowser->toPlainText().contains("First version");
+  hiddenView.show();spin(25);
+  result["shownTranscriptFlushesLatest"]=hiddenDocument.isNull() &&
+      hiddenBrowser->toPlainText().contains("Latest version") &&
+      !hiddenBrowser->toPlainText().contains("Intermediate version");
+  hiddenView.close();
+
+  AIConversationView historyView;
+  historyView.setAttribute(Qt::WA_DontShowOnScreen);
+  historyView.resize(550, 900);
+  QVector<AIChatMessage> history;
+  for(int turn=0;turn<10;++turn)
+  {
+    AIChatMessage item;
+    item.id="history-"+QString::number(turn);
+    item.role="user";
+    item.state=turn==9?"running":"completed";
+    if(turn==9)
+      item.timestampMs=QDateTime::currentMSecsSinceEpoch();
+    item.activityExpanded=true;
+    item.text=QString("History turn %1").arg(turn);
+    if(turn==0)
+      item.text+="\n\n[Historical shader](rdoc://shader/historical?line=7)";
+    for(int row=0;row<12;++row)
+    {
+      AIActivityItem activity;
+      activity.id=QString::number(row);
+      activity.title=QString("Activity %1 row %2").arg(turn).arg(row);
+      activity.completed=true;
+      if(turn==0 && row==0)
+      {
+        activity.liveText=true;
+        activity.detail="Older streamed text";
+      }
+      item.activity.push_back(activity);
+    }
+    history.push_back(item);
+  }
+  historyView.show();historyView.setMessages(history);spin(25);
+  auto *historyBrowser=historyView.findChild<QTextBrowser*>();
+  result["latestPageOmitsOlderTurns"]=historyBrowser->document()->find("History turn 0").isNull() &&
+      !historyBrowser->document()->find("Activity 9 row 0").isNull();
+  QPointer<QTextDocument> latestDocument=historyBrowser->document();
+  history[0].activity[0].detail+=" updated late";
+  historyView.setMessages(history);spin(80);
+  result["offPageStreamDoesNotRebuild"]=historyBrowser->document()==latestDocument;
+
+  historyView.scrollToMessage("history-0");spin(25);
+  result["oldActivityUsesPreview"]=historyBrowser->document()->find("Activity 0 row 0").isNull() &&
+      !historyBrowser->document()->find("Activity 0 row 11").isNull() &&
+      historyBrowser->document()->find("Activity 9 row 0").isNull();
+  QUrl openedHistoryLink;
+  historyView.setLinkHandler([&](const QUrl &url){ openedHistoryLink=url; });
+  const QUrl shader(historyBrowser->document()->find("Historical shader").charFormat().anchorHref());
+  QMetaObject::invokeMethod(historyBrowser,"anchorClicked",Qt::DirectConnection,Q_ARG(QUrl,shader));
+  result["historicalShaderLinkRoutes"]=openedHistoryLink==QUrl("rdoc://shader/historical?line=7");
+  const QUrl more(historyBrowser->document()->find("Show earlier activities").charFormat().anchorHref());
+  QMetaObject::invokeMethod(historyBrowser,"anchorClicked",Qt::DirectConnection,Q_ARG(QUrl,more));
+  spin(25);
+  result["olderActivityRemainsAvailable"]=!historyBrowser->document()->find("Activity 0 row 0").isNull() &&
+      !historyBrowser->document()->find("Older streamed text updated late").isNull();
+
+  // Reaching the bottom of an old page must not start following updates to the live page.
+  historyBrowser->verticalScrollBar()->triggerAction(QAbstractSlider::SliderToMaximum);
+  spin(25);
+  QPointer<QTextDocument> historyDocument=historyBrowser->document();
+  history.last().text="Newest visible content";
+  historyView.setMessages(history);spin(80);
+  result["latestUpdatesLeaveHistoricalPageAlone"]=historyBrowser->document()==historyDocument &&
+      !historyBrowser->document()->find("History turn 0").isNull() &&
+      historyBrowser->document()->find("Newest visible content").isNull();
+  historyBrowser->setTextCursor(historyBrowser->document()->find("Historical shader"));
+  history.last().text+=" after selection";
+  historyView.setMessages(history);spin(25);
+  result["tailUpdatesPreserveHistoricalSelection"]=historyBrowser->document()==historyDocument &&
+      historyBrowser->textCursor().selectedText()=="Historical shader";
+
+  const auto pageButton=[&](const QString &name) -> QToolButton * {
+    for(auto *button:historyView.findChildren<QToolButton*>())
+      if(button->accessibleName()==name)
+        return button;
+    return nullptr;
+  };
+  auto *nextPage=pageButton("Next page");
+  auto *previousPage=pageButton("Previous page");
+  if(nextPage && nextPage->isVisible() && nextPage->isEnabled())
+    nextPage->click();
+  spin(25);
+  result["nextPageShowsLatestContent"]=!historyBrowser->document()->find("Newest visible content after selection").isNull() &&
+      historyBrowser->document()->find("History turn 0").isNull();
+  if(previousPage && previousPage->isVisible() && previousPage->isEnabled())
+    previousPage->click();
+  spin(25);
+  result["previousPageShowsExpandedHistory"]=!historyBrowser->document()->find("Activity 0 row 0").isNull();
+  history[0].text+="\n\nUpdated historical text";
+  historyView.setMessages(history);spin(25);
+  result["visibleHistoricalEditRenders"]=!historyBrowser->document()->find("Updated historical text").isNull();
+  historyBrowser->setTextCursor(historyBrowser->document()->find("Historical shader"));
+  historyView.followSubmittedTurn();spin(25);
+  result["sendingReturnsToLatestPage"]=!historyBrowser->document()->find("Newest visible content").isNull() &&
+      !historyBrowser->textCursor().hasSelection();
+  historyView.close();
+
   AIConversationView view;view.setAttribute(Qt::WA_DontShowOnScreen);view.resize(550,900);view.show();
   auto browser=view.findChild<QTextBrowser*>();
   AIChatMessage message;message.id="user";message.role="user";message.taskId="task";
@@ -153,6 +271,18 @@ int main(int argc, char **argv) {
   result["artifactLink"]=browser->document()->find("report.md").charFormat().anchorHref().startsWith("replaylab-artifact://open/");
   result["safeText"]=browser->toPlainText().contains("<script>unsafe</script>");
   result["imageResource"]=hasImage(browser->document());
+
+  // Changing a result without changing the amount of text must update the transcript.
+  messages[1].text.replace("lighting", "material");
+  view.setMessages(messages);spin(25);
+  result["sameLengthEditRenders"]=!browser->document()->find("material").isNull() &&
+                                   browser->document()->find("lighting").isNull();
+  artifact["path"]="C:/output/result.md";
+  messages[1].artifacts.replace(0, artifact);
+  view.setMessages(messages);spin(25);
+  result["artifactOnlyEditRenders"]=browser->document()->find("result.md").charFormat().anchorHref()
+                                       .startsWith("replaylab-artifact://open/") &&
+                                     browser->document()->find("report.md").isNull();
   QTextCursor selected=browser->document()->find("Selected text");browser->setTextCursor(selected);
   auto selectedDocument=browser->document();
   messages[0].activity.last().detail+=" and new suffix";view.setMessages(messages);spin(80);
@@ -257,7 +387,14 @@ int main(int argc, char **argv) {
                 "codeHighlight", "blockCommentHighlight", "mathFunctionHighlight", "exponentLiteralHighlight",
                 "shaderSourceLink", "shaderWorkspaceLink", "shaderIncludeLink", "rejectExecutableLinks",
                 "multilineListsKeepNumbersAndLinks",
-                "artifactLink", "scrollAnchor", "selectedHistoryHeld", "submittedFollowupVisible",
+                "artifactLink", "sameLengthEditRenders", "artifactOnlyEditRenders", "scrollAnchor",
+                "hiddenTranscriptDoesNotRebuild", "shownTranscriptFlushesLatest",
+                "latestPageOmitsOlderTurns", "oldActivityUsesPreview", "offPageStreamDoesNotRebuild",
+                "olderActivityRemainsAvailable", "historicalShaderLinkRoutes", "latestUpdatesLeaveHistoricalPageAlone",
+                "tailUpdatesPreserveHistoricalSelection",
+                "nextPageShowsLatestContent", "previousPageShowsExpandedHistory", "visibleHistoricalEditRenders",
+                "sendingReturnsToLatestPage",
+                "selectedHistoryHeld", "submittedFollowupVisible",
                 "submittedFollowupAtTail", "followupStreamingVisible", "backgroundDoesNotStealScroll",
                 "unselectedFollowupAtTail"):
         assert evidence[key], (key, evidence, completed.stderr)

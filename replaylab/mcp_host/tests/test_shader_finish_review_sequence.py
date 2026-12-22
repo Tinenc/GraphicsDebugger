@@ -85,16 +85,19 @@ def test_complete_source_review_allows_final_validation_without_prior_compile(dr
     assert work.manager.validate_publication_gate(str(work.root))["finalSourceSha256"] == hashlib.sha256(proposal.read_bytes()).hexdigest()
 
 
-def test_visual_code_requires_current_reviewed_shader(draft, monkeypatch, tmp_path):
+@pytest.mark.parametrize("effect_explanation", [False, True])
+def test_visual_code_requires_current_reviewed_shader(draft, monkeypatch, tmp_path, effect_explanation):
     from src import visual_replies
 
     work, opened = draft
     monkeypatch.setattr(visual_replies, "root_path", lambda: tmp_path / "visuals")
-    monkeypatch.setattr(server, "get_current_renderdoc_context",
-                        lambda: json.dumps({"capture": {"captureSessionId": "capture-test"}}))
+    capture = {"captureSessionId": "a" * 32, "path": str(tmp_path / "current.rdc"), "api": "Vulkan"}
+    bound_capture = {**capture, "captureSessionId": "b" * 32}
+    monkeypatch.setattr(server, "get_current_renderdoc_context", lambda: json.dumps({"capture": capture}))
     report = mock.Mock()
     monkeypatch.setattr(server, "current_task_report_store", lambda: report)
     report.enabled = False
+    report.task_review_state.return_value = {"effectExplanationRequired": effect_explanation}
     report.register_reply_visual.return_value = True
 
     def publish_code():
@@ -106,8 +109,14 @@ def test_visual_code_requires_current_reviewed_shader(draft, monkeypatch, tmp_pa
                 {"id": "calculation", "text": "Calculation", "codeBlocks": [block]},
             ]),
         ]
-        return json.loads(server.publish_visual_reply("Shader explanation", cards))
+        with mock.patch.object(report, "enabled", effect_explanation), \
+             mock.patch.object(server, "_workspace_active_capture_context",
+                               return_value={"capture": bound_capture}):
+            return json.loads(server.publish_visual_reply("Shader explanation", cards))
 
+    if effect_explanation:
+        assert "different capture session" in publish_code()["error"]
+        bound_capture.update(capture)
     assert "Organize and validate this Shader" in publish_code()["error"]
     report.register_reply_visual.assert_not_called()
     proposal = Path(opened["proposalSourcePath"])
@@ -116,7 +125,7 @@ def test_visual_code_requires_current_reviewed_shader(draft, monkeypatch, tmp_pa
     final = json.loads(server.finish_shader_workspace_organization(
         str(work.root), opened["organizationId"], validate_for_apply=True, source_review_policy="strict",
     ))
-    assert final["wholeSourceValidated"], final
+    assert final.get("wholeSourceValidated"), final
     published = publish_code()
     assert published.get("publishedToChat"), published
     manifest = json.loads(Path(published["path"]).read_text(encoding="utf-8"))

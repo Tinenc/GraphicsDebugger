@@ -15,6 +15,32 @@ def test_descriptionless_generated_tool_registers_with_real_langchain():
     assert tool.description and asyncio.run(tool.ainvoke({"value": "ok"})) == "ok"
 
 
+def test_responses_plain_text_review_can_supply_every_property_without_visuals(tmp_path):
+    from replaylab_agent.agent_report import TASK_REVIEW_TOOL_SCHEMA, TaskReportStore
+
+    store = TaskReportStore("text-only", tmp_path)
+    store.begin_task_review("a" * 64)
+    tool = _langchain_tool("record_task_review", store.record_task_review,
+                           args_schema=TASK_REVIEW_TOOL_SCHEMA)
+    model = compatible_chat_model(ChatOpenAI, dict(model="fixture", api_key="test-key",
+                                                  use_responses_api=True))
+    bound = model.bind_tools([tool])
+    payload = model._get_request_payload("Say hello", **bound.kwargs)
+    fields = payload["tools"][0]["parameters"]["properties"]
+    review = dict(verdict="complete", criteria=[dict(requirement="Greet", status="satisfied",
+                                                     evidence="Answered hello")],
+                  findings=[], next_actions=[], blocker="", visual_review="",
+                  visual_checks=None, reviewed_answer=None, decision_request=None)
+    assert review.keys() == fields.keys()
+    for name in ("visual_checks", "reviewed_answer", "decision_request"):
+        assert {item["type"] for item in fields[name]["anyOf"]} == {"object", "null"}
+    receipt = tool.invoke(review)
+    assert receipt["verdict"] == "complete" and "visualReview" not in receipt
+    assert store.task_review_state()["fresh"]
+    with pytest.raises(ValueError, match="no published reply"):
+        tool.invoke(dict(review, visual_review="An unpublished image"))
+
+
 def test_gateway_pool_403_is_sent_once_and_never_rewritten_as_a_format_probe():
     calls = []
     def handler(request):

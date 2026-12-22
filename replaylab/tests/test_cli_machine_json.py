@@ -41,6 +41,25 @@ def _run_args(**changes):
     return SimpleNamespace(**values)
 
 
+def test_reasoning_effort_picker_cli_returns_per_model_choices(capsys, tmp_path):
+    from replaylab_agent.cli import main
+
+    path = tmp_path / "profiles.json"
+    store = ProfileStore(path)
+    store.add(Profile("official", "openai", "gpt-5.4", models=["gpt-5.4", "gpt-4.1"]))
+    store.save()
+    command = ["--config", str(path), "profile", "reasoning-efforts", "--profile", "official", "--json"]
+    assert main(command) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "profile": "official", "model": "gpt-5.4",
+        "efforts": ["none", "low", "medium", "high", "xhigh"],
+    }
+    assert main(command + ["--model", "gpt-4.1"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "profile": "official", "model": "gpt-4.1", "efforts": [],
+    }
+
+
 @pytest.mark.asyncio
 async def test_run_json_is_compact_utf8_and_model_uses_deepagents(
     monkeypatch, tmp_path

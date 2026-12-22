@@ -15,9 +15,10 @@ from replaylab_agent.connectors.subscription import (
     detect_subscription,
 )
 from replaylab_agent.doctor import run_doctor
-from replaylab_agent.errors import ConfigurationError
+from replaylab_agent.errors import AuthenticationError, ConfigurationError
 from replaylab_agent.process_env import (
     agent_command_argv,
+    antigravity_profile_has_login,
     codebuddy_profile_home,
     codex_profile_home,
     cursor_profile_home,
@@ -29,6 +30,7 @@ from replaylab_agent.process_env import (
     remove_codex_profile_home,
     remove_cursor_profile_home,
     remove_managed_vendor_profile_home,
+    require_managed_acp_login,
     resolve_agent_executable,
     resolve_known_vendor_executable,
     resolved_agent_argv,
@@ -347,6 +349,7 @@ def test_codex_environment_uses_profile_scoped_home_instead_of_global_home(
     ).resolve()
     assert environment["CODEX_HOME"] == str(expected)
     assert codex_profile_home(profile, environ=source) == expected
+    assert codex_profile_home(Profile("codex-second", "codex"), environ=source) != expected
     # Environment construction is side-effect free; the official Codex process
     # creates the profile home when login or app-server first needs it.
     assert not expected.exists()
@@ -364,6 +367,7 @@ def test_cursor_environment_and_permission_config_are_profile_scoped(
     source = {
         "LOCALAPPDATA": str(tmp_path / "local"),
         "CURSOR_CONFIG_DIR": str(global_config),
+        "XDG_CONFIG_HOME": str(tmp_path / "ambient-config"),
         "PATH": str(tmp_path / "bin"),
     }
 
@@ -374,7 +378,10 @@ def test_cursor_environment_and_permission_config_are_profile_scoped(
     assert environment["CURSOR_CONFIG_DIR"] == str(expected)
     assert environment["HOME"] == str(expected)
     assert environment["USERPROFILE"] == str(expected)
+    assert environment["XDG_CONFIG_HOME"] == str(expected / ".config")
     assert cursor_profile_home(profile, environ=source) == expected
+    second = Profile("cursor-second", profile.preset, options=profile.options)
+    assert cursor_profile_home(second, environ=source) != expected
     assert not expected.exists()
 
     config_path = ensure_cursor_profile_config(profile, environ=source)
@@ -420,6 +427,8 @@ def test_codebuddy_environment_is_profile_scoped_and_ignores_global_config(
 
     assert environment["CODEBUDDY_CONFIG_DIR"] == str(expected)
     assert codebuddy_profile_home(profile, environ=source) == expected
+    second = Profile("codebuddy-second", profile.preset, options=profile.options)
+    assert codebuddy_profile_home(second, environ=source) != expected
     assert environment.get("HOME") != str(expected)
     assert not expected.exists()
 
@@ -429,6 +438,8 @@ def test_codebuddy_environment_is_profile_scoped_and_ignores_global_config(
     [
         ("copilot-acp", "copilot", "COPILOT_HOME"),
         ("gemini-acp", "gemini", "GEMINI_CLI_HOME"),
+        ("antigravity-acp", "antigravity", "HOME"),
+        ("deepseek-harness-acp", "deepseek-harness", "DSH_HOME"),
         ("kimi-acp", "kimi", "KIMI_CODE_HOME"),
         ("claude-code-acp", "claude", "CLAUDE_CONFIG_DIR"),
     ],
@@ -452,11 +463,15 @@ def test_other_subscription_vendor_state_is_profile_scoped(
         tmp_path / "local" / "ReplayLab" / directory / profile.id
     ).resolve()
     assert environment[environment_key] == str(expected)
+    secondary = Profile("second-account", preset, options={"allow_unsandboxed_agent": True})
+    assert external_agent_environment(secondary, environ=source)[environment_key] != str(expected)
     assert managed_vendor_profile_home(profile, environ=source) == expected
     assert not expected.exists()
-    if preset in {"gemini-acp", "kimi-acp"}:
+    if preset in {"gemini-acp", "kimi-acp", "antigravity-acp", "deepseek-harness-acp"}:
         assert environment["HOME"] == str(expected)
         assert environment["USERPROFILE"] == str(expected)
+    if preset == "copilot-acp":
+        assert environment["GH_CONFIG_DIR"] == str(expected / "github-cli")
 
 
 def test_qwen_uses_managed_os_home_and_encrypted_token_storage(tmp_path) -> None:
@@ -473,7 +488,40 @@ def test_qwen_uses_managed_os_home_and_encrypted_token_storage(tmp_path) -> None
     environment = external_agent_environment(profile, environ=source)
     expected = managed_vendor_profile_home(profile, environ=source)
     assert environment["HOME"] == environment["USERPROFILE"] == str(expected)
+    assert environment["QWEN_HOME"] == str(expected / ".qwen")
+    second = Profile("qwen-second", profile.preset, options=profile.options)
+    assert external_agent_environment(second, environ=source)["QWEN_HOME"] != environment["QWEN_HOME"]
     assert environment["QWEN_CODE_FORCE_ENCRYPTED_FILE_STORAGE"] == "true"
+
+
+@pytest.mark.parametrize("name", ["antigravity-oauth-token", "jetski-standalone-oauth-token"])
+def test_antigravity_uses_one_profile_login_for_test_and_tasks(tmp_path, name):
+    source = {"LOCALAPPDATA": str(tmp_path), "USERPROFILE": str(tmp_path / "desktop")}
+    options = {"allow_unsandboxed_agent": True}
+    left = external_agent_environment(Profile("agy-left", "antigravity-acp", options=options),
+                                      environ=source)
+    right = external_agent_environment(Profile("agy-right", "antigravity-acp", options=options),
+                                       environ=source)
+    assert left["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == right["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    _write_file(Path(source["USERPROFILE"]) / ".gemini" / "antigravity-cli" / name, b"desktop")
+    _write_file(Path(left["USERPROFILE"]) / ".gemini" / "antigravity-cli" / name, b"left")
+    assert antigravity_profile_has_login(left)
+    require_managed_acp_login("antigravity-acp", left)
+    assert not antigravity_profile_has_login(right)
+    with pytest.raises(AuthenticationError, match="this connection"):
+        require_managed_acp_login("antigravity-acp", right)
+
+
+def test_deepseek_preserves_global_key_fallback_only_without_a_scoped_credential(tmp_path):
+    source = {"LOCALAPPDATA": str(tmp_path), "DEEPSEEK_API_KEY": "fixture-legacy"}
+    options = {"allow_unsandboxed_agent": True}
+    left = Profile("dsh-left", "deepseek-harness-acp", options=options)
+    right = Profile("dsh-right", "deepseek-harness-acp", options=options)
+    local = managed_vendor_profile_home(left, environ=source)
+    _write_file(local / ".credentials.yaml",
+                b"version: 1\nrefs:\n  DEEPSEEK_API_KEY: fixture-profile\n")
+    assert "DEEPSEEK_API_KEY" not in external_agent_environment(left, environ=source)
+    assert external_agent_environment(right, environ=source)["DEEPSEEK_API_KEY"] == "fixture-legacy"
 
 
 def test_managed_vendor_home_removal_leaves_global_state_untouched(tmp_path) -> None:
@@ -788,3 +836,47 @@ def test_generic_resolver_ignores_relative_path_entries(tmp_path) -> None:
 
     _write_file(tmp_path / "codex", b"not-trusted-from-cwd")
     assert resolve_executable("codex", environ={"PATH": "."}) == ""
+
+
+def test_external_agent_environment_preserves_proxy_while_mcp_host_stays_loopback(
+    tmp_path,
+) -> None:
+    from replaylab_agent.process_env import (
+        _merge_no_proxy,
+        _parse_windows_proxy_server,
+    )
+
+    profile = Profile(
+        "antigravity-main",
+        "antigravity-acp",
+        options={"allow_unsandboxed_agent": True},
+    )
+    source = {
+        "LOCALAPPDATA": str(tmp_path / "local"),
+        "PATH": str(tmp_path / "bin"),
+        "HTTP_PROXY": "http://127.0.0.1:7890",
+        "HTTPS_PROXY": "http://127.0.0.1:7890",
+        "NO_PROXY": "corp.internal",
+    }
+
+    agent = external_agent_environment(profile, environ=source)
+    host = host_process_environment(environ=source)
+
+    assert agent["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert agent["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert "corp.internal" in agent["NO_PROXY"]
+    for host_entry in ("localhost", "127.0.0.1", "::1"):
+        assert host_entry in agent["NO_PROXY"]
+    assert "HTTP_PROXY" not in host
+    assert "HTTPS_PROXY" not in host
+
+    assert _parse_windows_proxy_server("127.0.0.1:7890") == {
+        "HTTP_PROXY": "http://127.0.0.1:7890",
+        "HTTPS_PROXY": "http://127.0.0.1:7890",
+    }
+    assert _parse_windows_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:7891") == {
+        "HTTP_PROXY": "http://127.0.0.1:7890",
+        "HTTPS_PROXY": "http://127.0.0.1:7890",
+        "ALL_PROXY": "socks5://127.0.0.1:7891",
+    }
+    assert _merge_no_proxy("*.local;<local>") == "*.local,localhost,127.0.0.1,::1"

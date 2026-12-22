@@ -144,7 +144,11 @@ for line in sys.stdin:
         account = (
             {
                 "type": "chatgpt",
-                "email": "test@example.invalid",
+                "email": (
+                    "previous@example.invalid"
+                    if mode == "login-reauth" and not login_completed
+                    else "test@example.invalid"
+                ),
                 "planType": "plus",
             }
             if authenticated
@@ -164,6 +168,7 @@ for line in sys.stdin:
                             "id": "codex-test",
                             "model": "codex-test",
                             "displayName": "Codex Test",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}],
                             "hidden": False,
                             "isDefault": True,
                         }

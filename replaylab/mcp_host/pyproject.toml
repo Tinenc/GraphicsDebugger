@@ -1,6 +1,6 @@
 [project]
 name = "renderdoc-mcp"
-version = "1.46.142"
+version = "1.46.150"
 description = "ReplayLab sidecar host for RenderDocUltra's built-in AI integration, capture analysis, and shader workflows"
 requires-python = ">=3.10"
 dependencies = [

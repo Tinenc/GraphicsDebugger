@@ -1657,6 +1657,7 @@ class CodexAppServerConnector:
         on_reasoning: ReasoningCallback | None = None,
         on_assistant_message: AssistantMessageCallback | None = None,
         keep_thread: bool = False,
+        reasoning_effort: str = "",
     ) -> ExternalAgentResult:
         if not prompt.strip():
             raise ConfigurationError("Codex prompt must not be empty")
@@ -1886,6 +1887,8 @@ class CodexAppServerConnector:
                     turn_params.pop("permissions", None)
                 if model:
                     turn_params["model"] = model
+                if reasoning_effort:
+                    turn_params["effort"] = reasoning_effort
                 # Capacity recovery shares this turn's time budget; a provider
                 # failure must not grant another full timeout on each retry.
                 turn_deadline = asyncio.get_running_loop().time() + self.timeout

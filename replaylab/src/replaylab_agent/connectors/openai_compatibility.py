@@ -120,7 +120,7 @@ def _repair(error, config, rejected, attempted):
     return None
 
 
-def compatible_chat_model(model_type, config: dict[str, Any]):
+def compatible_chat_model(model_type, config: dict[str, Any], *, require_reasoning_effort: bool = False):
     """Preserve ChatOpenAI's bind_tools/streaming contract without graph retries."""
     from pydantic import PrivateAttr
     if not isinstance(model_type, type) or not callable(getattr(model_type, "_agenerate", None)):
@@ -132,6 +132,7 @@ def compatible_chat_model(model_type, config: dict[str, Any]):
             _bread_rejected: set = PrivateAttr(default_factory=set)
             _bread_delegate: Any = PrivateAttr(default=None)
             _bread_max_retries: int = PrivateAttr(default=0)
+            _bread_require_reasoning_effort: bool = PrivateAttr(default=False)
 
             async def ainvoke(self, input, config=None, **kwargs):
                 # The graph receives only the successful model message. Existing tool
@@ -176,6 +177,8 @@ def compatible_chat_model(model_type, config: dict[str, Any]):
                 if repair is None:
                     return False
                 updated, rejected = repair
+                if self._bread_require_reasoning_effort and rejected & {"reasoning", "reasoning_effort"}:
+                    return False
                 key = (str(updated.get("base_url") or "").rstrip("/"),
                        "responses" if updated.get("use_responses_api") else "chat", tuple(sorted(rejected)))
                 if key in attempted:
@@ -254,4 +257,5 @@ def compatible_chat_model(model_type, config: dict[str, Any]):
     model = adapter_type(**sdk_config)
     model._bread_config = sdk_config
     model._bread_max_retries = config.get("max_retries", 0)
+    model._bread_require_reasoning_effort = require_reasoning_effort
     return model

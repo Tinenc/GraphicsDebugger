@@ -32,6 +32,7 @@
 #include <QHash>
 #include <QImage>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QMap>
 #include <QPair>
 #include <QPointer>
@@ -167,6 +168,7 @@ private:
     // changes the composer pickers without changing an already running AgentHost process.
     QString profileId;
     QString modelId;
+    QJsonObject reasoningEfforts;    // Connection ID -> model ID -> explicit effort.
     qint64 createdMs = 0;
     qint64 updatedMs = 0;
     int omittedMessageCount = 0;
@@ -175,6 +177,7 @@ private:
     QVector<AIChatMessage> messages;
     QSet<QString> incompleteHistoryMessageIds;
     ClarificationPrompt clarification;
+    QString captureKey;    // Empty for a global conversation, otherwise bound to one capture.
   };
 
   struct PendingChat
@@ -182,10 +185,10 @@ private:
     QString taskId;
     QString messageId;
     QString conversationId;
-    // Freeze the conversation-owned provider selection at submit time so later picker changes
-    // cannot rebind queued work to another provider or model.
+    // Freeze the conversation-owned model settings at submit time.
     QString profileId;
     QString modelId;
+    QString reasoningEffort;
     QString prompt;
     QString effectivePrompt;
     QString skill;
@@ -251,6 +254,7 @@ private:
   void refreshConversationList();
   void refreshPendingChats();
   void createConversation();
+  ConversationThread newConversation() const;
   void deleteConversation(const QString &conversationId = QString());
   void forgetDeletedTask(const QString &taskId);
   void toggleConversationPinned(const QString &conversationId);
@@ -284,6 +288,7 @@ private:
 
   void loadConversations();
   void saveConversations();
+  void saveConversationScope(const QString &capturePath);
   void scheduleConversationSave();
   void resetConversations();
   QJsonObject conversationToJSON(const ConversationThread &thread, int *remainingChars) const;
@@ -310,7 +315,9 @@ private:
 
   QString findAgentCLI() const;
   QString findBridgeInstance() const;
-  bool findBridgeBinding(QString *instanceId, QString *captureSessionId) const;
+  // A marked request can wait for its known capture session to publish a fresh heartbeat.
+  bool findBridgeBinding(QString *instanceId, QString *captureSessionId,
+                         const QString &expectedAnnotationSession = QString()) const;
   QString taskEventRoot() const;
   QString activeConversationTaskId() const;
   void configureProcess(QProcess *process, const QString &credentialProfile,
@@ -328,6 +335,8 @@ private:
   void refreshProfiles(QObject *completionOwner = NULL,
                        const std::function<void()> &completion = std::function<void()>());
   void refreshModelCombo();
+  void refreshReasoningEffortCombo();
+  void selectReasoningEffort(int index);
   bool repairConversationConnectionSelections();
   void syncConnectionSelectionFromConversation();
   void selectProfile(int index);
@@ -447,6 +456,7 @@ private:
   AIPendingChatView *m_PendingChats = NULL;
   QComboBox *m_ProfileCombo = NULL;
   QComboBox *m_ModelCombo = NULL;
+  QComboBox *m_ReasoningEffortCombo = NULL;
   AIConversationView *m_Transcript = NULL;
   QFrame *m_ClarificationPanel = NULL;
   QLabel *m_ClarificationQuestion = NULL;
@@ -473,6 +483,9 @@ private:
   QTimer *m_EventTimer = NULL;
   QTimer *m_ConnectionStatusTimer = NULL;
   QTimer *m_ConversationSaveTimer = NULL;
+  // Wall-clock of the last completed full-transcript snapshot. Used to rate-limit the
+  // trailing-edge save debounce so task-driven mutations stop stacking encodes.
+  qint64 m_LastConversationSaveMs = 0;
   QTimer *m_ConversationRenderTimer = NULL;
   QTimer *m_ChatContextFreezeTimer = NULL;
   QString m_CLIPath;
@@ -516,6 +529,8 @@ private:
   QHash<QString, QString> m_ProfileKeyEnvs;
   QHash<QString, QStringList> m_ProfileModels;
   QHash<QString, QString> m_ProfileDefaultModels;
+  QHash<QString, QHash<QString, QStringList>> m_ModelReasoningEfforts;
+  bool m_ReasoningEffortProbeRunning = false;
   QHash<QString, QStringList> m_ProfileRunInputSchemas;
   QJsonArray m_ProfileRows;
   // Settings pages can outlive this panel. Keep every configuration command registered with the
@@ -573,5 +588,6 @@ private:
   bool m_LoadingConversations = false;
   // Set when this capture's conversation store could not be read. The store is then
   // never written, so a transient read failure cannot destroy the stored history.
-  bool m_ConversationStoreReadOnly = false;
+  bool m_GlobalConversationStoreReadOnly = false;
+  bool m_CaptureConversationStoreReadOnly = false;
 };
