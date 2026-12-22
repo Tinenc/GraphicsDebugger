@@ -1,0 +1,59 @@
+{
+  "branch": "endfield/import",
+  "baseCommit": "1641783fe911b3f0d67f41df194022f4e38295ac",
+  "breadSource": "3906e66b19a30521cc5f6c8f486bd43de2eb9e80",
+  "coreVersion": "1.46",
+  "guiVersion": "1.46.150",
+  "runtimeInputsSha256": "f9315104ad823e5420db7b3617aa2f297a58099231c0fc94d79aa46c1df4bd71",
+  "binariesSha256": {
+    "qTinecmaTool.exe": "3f6f05e0325ab528fa574eccd31c88263784525b990eeed2e652927cbdb50ef2",
+    "TinecmaTool.dll": "a62e83671354fa5bbb21be30f4453e6aeb0ff386c6a483299d6765b231ced8f5",
+    "TinecmaToolcmd.exe": "dc74bcc9667d85ac2417abc802812f8643728c7666fe285de0ffa7ec6d675c6d",
+    "x86/TinecmaTool.dll": "f10b32d0a6c26c7f3978536637a33fb927335d4549f7ba0e4dd0c32528f93c08",
+    "x86/TinecmaToolcmd.exe": "4c3e8651b786328fa8e9da93259b624746b0d58abe88b8f8a58e412f5718cdc2",
+    "replaylab/BreadMCP.exe": "951d34184825431ddcb02a1f608a413a871a39fb8596d7a073970a75f13d83bb"
+  },
+  "targetedPytest": {
+    "agent": {
+      "tests": 169,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "host": {
+      "tests": 54,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  },
+  "python36SyntaxFiles": 82,
+  "d3d11": {
+    "uiChecks": 50,
+    "constantBufferRollback": true,
+    "shaderRollback": true,
+    "meshExport": true,
+    "captureHashUnchanged": true,
+    "fixtureSource": "DF generated test captures",
+    "standaloneCapture": "EndFrameCapture failed on both original 1.44 and updated 1.46"
+  },
+  "d3d12": {
+    "api": "GraphicsAPI.D3D12",
+    "frame": 11641,
+    "actions": 823,
+    "captureHashUnchanged": true
+  },
+  "frozenMcp": {
+    "apis": [
+      "D3D11",
+      "D3D12"
+    ],
+    "enumeratedToolsPerApi": 271,
+    "smokePassed": true
+  },
+  "untested": [
+    "Live in-game capture per target",
+    "Online model provider login",
+    "Full feature coverage of each game"
+  ]
+}
