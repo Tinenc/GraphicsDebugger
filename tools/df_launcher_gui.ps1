@@ -157,6 +157,24 @@ function Get-ActiveBreadInstanceCount {
     return $count
 }
 
+function Get-DefaultCaptureDir {
+    $uiConfig = Join-Path $env:APPDATA "qTinecmaTool\UI.config"
+    if (Test-Path -LiteralPath $uiConfig -PathType Leaf) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($uiConfig, [System.Text.Encoding]::UTF8)
+            foreach ($key in @("TemporaryCaptureDirectory", "DefaultCaptureSaveDirectory")) {
+                if ($raw -match ('"' + $key + '"\s*:\s*"([^"]+)"')) {
+                    $val = $matches[1].Replace('\\', '\').Trim()
+                    if (![string]::IsNullOrWhiteSpace($val)) {
+                        return $val
+                    }
+                }
+            }
+        } catch {}
+    }
+    return (Join-Path $env:TEMP "RenderDoc")
+}
+
 function Find-LatestRdc {
     param([string]$ExtraDir = "")
     $searchDirs = New-Object System.Collections.Generic.List[string]
@@ -203,7 +221,7 @@ $cBtnGray  = [System.Drawing.Color]::FromArgb(60, 64, 75)
 # ---------------------------------------------------------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "TinecmaTool (DF + Bread) - 图形抓帧启动控制中心"
-$form.Size = New-Object System.Drawing.Size(748, 742)
+$form.Size = New-Object System.Drawing.Size(748, 782)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -356,7 +374,7 @@ $form.Controls.Add($grpOpts)
 # 4. GroupBox: 环境体检与快捷工具箱 (Pre-flight Check & Quick Tools)
 $grpTools = New-Object System.Windows.Forms.GroupBox
 $grpTools.Location = New-Object System.Drawing.Point(24, 366)
-$grpTools.Size = New-Object System.Drawing.Size(684, 174)
+$grpTools.Size = New-Object System.Drawing.Size(684, 214)
 $grpTools.Text = " 环境体检与快捷工具箱 (Pre-flight Check & Quick Tools) "
 $grpTools.ForeColor = [System.Drawing.Color]::FromArgb(210, 210, 210)
 $grpTools.BackColor = $cBgGroup
@@ -442,8 +460,21 @@ $btnDocOrAdmin.FlatAppearance.BorderSize = 0
 $btnDocOrAdmin.Cursor = [System.Windows.Forms.Cursors]::Hand
 $grpTools.Controls.Add($btnDocOrAdmin)
 
+# Row 3: Open default capture directory
+$btnOpenCapDir = New-Object System.Windows.Forms.Button
+$btnOpenCapDir.Location = New-Object System.Drawing.Point(16, 134)
+$btnOpenCapDir.Size = New-Object System.Drawing.Size(652, 34)
+$btnOpenCapDir.Text = "[默认截帧目录] 打开存储文件夹: " + (Get-DefaultCaptureDir)
+$btnOpenCapDir.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9, [System.Drawing.FontStyle]::Bold)
+$btnOpenCapDir.BackColor = [System.Drawing.Color]::FromArgb(48, 78, 92)
+$btnOpenCapDir.ForeColor = [System.Drawing.Color]::White
+$btnOpenCapDir.FlatStyle = "Flat"
+$btnOpenCapDir.FlatAppearance.BorderSize = 0
+$btnOpenCapDir.Cursor = [System.Windows.Forms.Cursors]::Hand
+$grpTools.Controls.Add($btnOpenCapDir)
+
 $lblToolStatus = New-Object System.Windows.Forms.Label
-$lblToolStatus.Location = New-Object System.Drawing.Point(16, 136)
+$lblToolStatus.Location = New-Object System.Drawing.Point(16, 176)
 $lblToolStatus.Size = New-Object System.Drawing.Size(652, 30)
 $lblToolStatus.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 8.8, [System.Drawing.FontStyle]::Bold)
 $lblToolStatus.ForeColor = $cGreen
@@ -454,7 +485,7 @@ $form.Controls.Add($grpTools)
 
 # 5. GroupBox: 抓帧流程与验收要点
 $grpTips = New-Object System.Windows.Forms.GroupBox
-$grpTips.Location = New-Object System.Drawing.Point(24, 546)
+$grpTips.Location = New-Object System.Drawing.Point(24, 586)
 $grpTips.Size = New-Object System.Drawing.Size(684, 76)
 $grpTips.Text = " 使用说明与验收要点 "
 $grpTips.ForeColor = [System.Drawing.Color]::FromArgb(210, 210, 210)
@@ -478,7 +509,7 @@ $form.Controls.Add($grpTips)
 
 # 6. Action Banner & Buttons
 $lblEnterNotice = New-Object System.Windows.Forms.Label
-$lblEnterNotice.Location = New-Object System.Drawing.Point(24, 630)
+$lblEnterNotice.Location = New-Object System.Drawing.Point(24, 670)
 $lblEnterNotice.Size = New-Object System.Drawing.Size(390, 22)
 $lblEnterNotice.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9.5, [System.Drawing.FontStyle]::Bold)
 $lblEnterNotice.ForeColor = [System.Drawing.Color]::FromArgb(255, 215, 80)
@@ -486,7 +517,7 @@ $lblEnterNotice.Text = "确认配置后，按 Enter 键一键启动抓帧工具"
 $form.Controls.Add($lblEnterNotice)
 
 $chkKeepOpen = New-Object System.Windows.Forms.CheckBox
-$chkKeepOpen.Location = New-Object System.Drawing.Point(430, 628)
+$chkKeepOpen.Location = New-Object System.Drawing.Point(430, 668)
 $chkKeepOpen.Size = New-Object System.Drawing.Size(278, 24)
 $chkKeepOpen.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
 $chkKeepOpen.ForeColor = [System.Drawing.Color]::FromArgb(200, 220, 255)
@@ -494,7 +525,7 @@ $chkKeepOpen.Text = "启动后保持控制面板开启 (推荐)"
 $form.Controls.Add($chkKeepOpen)
 
 $btnLaunch = New-Object System.Windows.Forms.Button
-$btnLaunch.Location = New-Object System.Drawing.Point(24, 656)
+$btnLaunch.Location = New-Object System.Drawing.Point(24, 696)
 $btnLaunch.Size = New-Object System.Drawing.Size(390, 44)
 $btnLaunch.Text = "▶ 启动 TinecmaTool 并拉起目标 (Enter)"
 $btnLaunch.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 11, [System.Drawing.FontStyle]::Bold)
@@ -505,7 +536,7 @@ $btnLaunch.FlatAppearance.BorderSize = 0
 $btnLaunch.Cursor = [System.Windows.Forms.Cursors]::Hand
 
 $btnExit = New-Object System.Windows.Forms.Button
-$btnExit.Location = New-Object System.Drawing.Point(430, 656)
+$btnExit.Location = New-Object System.Drawing.Point(430, 696)
 $btnExit.Size = New-Object System.Drawing.Size(278, 44)
 $btnExit.Text = "✕ 退出面板 (Esc)"
 $btnExit.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 10.5)
@@ -796,6 +827,23 @@ $btnDocOrAdmin.Add_Click({
             $lblToolStatus.ForeColor = $cGreen
             $lblToolStatus.Text = "[文档已打开] tools\README.md"
         }
+    }
+})
+
+# Tool 7: Open Default Capture Storage Folder
+$btnOpenCapDir.Add_Click({
+    try {
+        $capDir = Get-DefaultCaptureDir
+        if (!(Test-Path -LiteralPath $capDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $capDir -Force | Out-Null
+        }
+        $btnOpenCapDir.Text = "[默认截帧目录] 打开存储文件夹: " + $capDir
+        Start-Process -FilePath "explorer.exe" -ArgumentList ('"' + $capDir + '"') | Out-Null
+        $lblToolStatus.ForeColor = $cGreen
+        $lblToolStatus.Text = "[已打开目录] " + $capDir
+    } catch {
+        $lblToolStatus.ForeColor = $cRed
+        $lblToolStatus.Text = "[打开目录失败] " + $_.Exception.Message
     }
 })
 
