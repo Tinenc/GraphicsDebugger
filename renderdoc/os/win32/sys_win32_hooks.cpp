@@ -34,6 +34,12 @@
 typedef int(WSAAPI *PFN_WSASTARTUP)(__in WORD wVersionRequested, __out LPWSADATA lpWSAData);
 typedef int(WSAAPI *PFN_WSACLEANUP)();
 
+typedef BOOL(WINAPI *PFN_CREATE_PROCESS_INTERNAL_W)(
+    HANDLE hUserToken, LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
+    LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes,
+    BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory,
+    LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation, PHANDLE hNewToken);
+
 typedef BOOL(WINAPI *PFN_CREATE_PROCESS_A)(LPCSTR lpApplicationName, LPSTR lpCommandLine,
                                            LPSECURITY_ATTRIBUTES lpProcessAttributes,
                                            LPSECURITY_ATTRIBUTES lpThreadAttributes,
@@ -130,6 +136,13 @@ public:
 
     m_RecurseSlot = Threading::AllocateTLSSlot();
     Threading::SetTLSValue(m_RecurseSlot, NULL);
+
+    InstallCreateProcessInternalInlineHook();
+  }
+
+  void RemoveHooks()
+  {
+    RemoveCreateProcessInternalInlineHook();
   }
 
 private:
@@ -137,6 +150,172 @@ private:
 
   int m_WSARefCount;
   uint64_t m_RecurseSlot = 0;
+
+#if ENABLED(RDOC_X64)
+  byte *m_CreateProcessInternalTarget = NULL;
+  byte m_CreateProcessInternalOrigBytes[32] = {};
+  size_t m_CreateProcessInternalPatchLen = 0;
+  PFN_CREATE_PROCESS_INTERNAL_W m_CreateProcessInternalTrampoline = NULL;
+#endif
+
+  static size_t MeasureSafeX64Prologue(const byte *code, size_t minBytes, size_t maxBytes)
+  {
+    size_t off = 0;
+    while(off < minBytes && off < maxBytes)
+    {
+      byte b0 = code[off];
+      size_t insnLen = 0;
+
+      if(b0 >= 0x50 && b0 <= 0x57)
+      {
+        insnLen = 1;    // push r64
+      }
+      else if((b0 == 0x40 || b0 == 0x41) && off + 1 < maxBytes && code[off + 1] >= 0x50 &&
+              code[off + 1] <= 0x57)
+      {
+        insnLen = 2;    // REX push r64
+      }
+      else if(b0 == 0xB8 && off + 5 <= maxBytes)
+      {
+        insnLen = 5;    // mov eax, imm32
+      }
+      else if((b0 == 0x4C && off + 3 <= maxBytes && code[off + 1] == 0x8B &&
+               code[off + 2] == 0xDC) ||
+              (b0 == 0x48 && off + 3 <= maxBytes && code[off + 1] == 0x8B && code[off + 2] == 0xC4))
+      {
+        insnLen = 3;    // mov r11/rax, rsp
+      }
+      else if(b0 == 0x48 && off + 4 <= maxBytes && code[off + 1] == 0x83 && code[off + 2] == 0xEC)
+      {
+        insnLen = 4;    // sub rsp, imm8
+      }
+      else if(b0 == 0x48 && off + 7 <= maxBytes && code[off + 1] == 0x81 && code[off + 2] == 0xEC)
+      {
+        insnLen = 7;    // sub rsp, imm32
+      }
+      else if(b0 == 0x48 && off + 5 <= maxBytes && code[off + 1] == 0x89 &&
+              (code[off + 2] == 0x5C || code[off + 2] == 0x74 || code[off + 2] == 0x7C ||
+               code[off + 2] == 0x4C || code[off + 2] == 0x54) &&
+              code[off + 3] == 0x24)
+      {
+        insnLen = 5;    // mov [rsp+disp8], r64
+      }
+      else if(b0 == 0x49 && off + 5 <= maxBytes && code[off + 1] == 0x83 && code[off + 2] == 0x63)
+      {
+        insnLen = 5;    // and qword ptr [r11+disp8], imm8
+      }
+      else
+      {
+        return 0;
+      }
+
+      if(off + insnLen > maxBytes)
+        return 0;
+      off += insnLen;
+    }
+
+    return off >= minBytes ? off : 0;
+  }
+
+  void InstallCreateProcessInternalInlineHook()
+  {
+#if ENABLED(RDOC_X64)
+    if(m_CreateProcessInternalTarget != NULL)
+      return;
+
+    HMODULE kbase = GetModuleHandleW(L"kernelbase.dll");
+    if(!kbase)
+      return;
+
+    byte *target = (byte *)GetProcAddress(kbase, "CreateProcessInternalW");
+    if(!target)
+      return;
+
+    const size_t kJumpSize = 14;
+    size_t patchLen = MeasureSafeX64Prologue(target, kJumpSize, sizeof(m_CreateProcessInternalOrigBytes));
+    if(patchLen < kJumpSize || patchLen > sizeof(m_CreateProcessInternalOrigBytes))
+    {
+      RDCWARN("Skipping kernelbase!CreateProcessInternalW inline hook: unrecognized prologue");
+      return;
+    }
+
+    byte *tramp =
+        (byte *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if(!tramp)
+      return;
+
+    memcpy(m_CreateProcessInternalOrigBytes, target, patchLen);
+    memcpy(tramp, target, patchLen);
+
+    // FF 25 00 00 00 00 <64-bit return address>
+    tramp[patchLen + 0] = 0xFF;
+    tramp[patchLen + 1] = 0x25;
+    tramp[patchLen + 2] = 0x00;
+    tramp[patchLen + 3] = 0x00;
+    tramp[patchLen + 4] = 0x00;
+    tramp[patchLen + 5] = 0x00;
+    uint64_t retAddr = (uint64_t)(target + patchLen);
+    memcpy(tramp + patchLen + 6, &retAddr, sizeof(retAddr));
+
+    DWORD oldProt = 0;
+    if(!VirtualProtect(target, patchLen, PAGE_EXECUTE_READWRITE, &oldProt))
+    {
+      VirtualFree(tramp, 0, MEM_RELEASE);
+      RDCWARN("Failed to make kernelbase!CreateProcessInternalW writable (err=%lu)", GetLastError());
+      return;
+    }
+
+    m_CreateProcessInternalTrampoline = (PFN_CREATE_PROCESS_INTERNAL_W)tramp;
+    m_CreateProcessInternalPatchLen = patchLen;
+    m_CreateProcessInternalTarget = target;
+
+    byte patch[32] = {};
+    patch[0] = 0xFF;
+    patch[1] = 0x25;
+    patch[2] = 0x00;
+    patch[3] = 0x00;
+    patch[4] = 0x00;
+    patch[5] = 0x00;
+    uint64_t hookAddr = (uint64_t)&CreateProcessInternalW_hook;
+    memcpy(patch + 6, &hookAddr, sizeof(hookAddr));
+    for(size_t i = kJumpSize; i < patchLen; i++)
+      patch[i] = 0x90;
+
+    memcpy(target, patch, patchLen);
+
+    DWORD dummyProt = 0;
+    VirtualProtect(target, patchLen, oldProt, &dummyProt);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    FlushInstructionCache(GetCurrentProcess(), target, patchLen);
+
+    RDCLOG("Installed x64 inline hook on kernelbase!CreateProcessInternalW (target=%p, patchLen=%zu)",
+           target, patchLen);
+#endif
+  }
+
+  void RemoveCreateProcessInternalInlineHook()
+  {
+#if ENABLED(RDOC_X64)
+    if(!m_CreateProcessInternalTarget || m_CreateProcessInternalPatchLen == 0)
+      return;
+
+    DWORD oldProt = 0;
+    if(VirtualProtect(m_CreateProcessInternalTarget, m_CreateProcessInternalPatchLen,
+                      PAGE_EXECUTE_READWRITE, &oldProt))
+    {
+      memcpy(m_CreateProcessInternalTarget, m_CreateProcessInternalOrigBytes,
+             m_CreateProcessInternalPatchLen);
+      DWORD dummyProt = 0;
+      VirtualProtect(m_CreateProcessInternalTarget, m_CreateProcessInternalPatchLen, oldProt,
+                     &dummyProt);
+      FlushInstructionCache(GetCurrentProcess(), m_CreateProcessInternalTarget,
+                            m_CreateProcessInternalPatchLen);
+    }
+
+    m_CreateProcessInternalTarget = NULL;
+    m_CreateProcessInternalPatchLen = 0;
+#endif
+  }
 
   bool CheckRecurse()
   {
@@ -328,7 +507,9 @@ private:
   {
     if(text.contains("tinecmatoolcmd.exe") || text.contains("qtinecmatool.exe") ||
        text.contains("platformprocess.exe") || text.contains("qbblink") ||
-       text.contains("crashpad_handler"))
+       text.contains("crashpad_handler") || text.contains("ace-setup") ||
+       text.contains("ace-tray") || text.contains("anticheatexpert") ||
+       text.contains("sguard") || text.contains("crashsight"))
     {
       return true;
     }
@@ -633,6 +814,39 @@ private:
         dwCreationFlags, ShouldInject(lpApplicationName, lpCommandLine), lpEnvironment,
         lpProcessInformation);
   }
+
+#if ENABLED(RDOC_X64)
+  static BOOL WINAPI CreateProcessInternalW_hook(
+      HANDLE hUserToken, LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
+      LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes,
+      BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory,
+      LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation, PHANDLE hNewToken)
+  {
+    PFN_CREATE_PROCESS_INTERNAL_W realFn = syshooks.m_CreateProcessInternalTrampoline;
+    if(!realFn)
+      return FALSE;
+
+    const bool inject = ShouldInject(lpApplicationName, lpCommandLine);
+    if(Threading::GetTLSValue(syshooks.m_RecurseSlot) == NULL)
+    {
+      rdcstr app = lpApplicationName ? StringFormat::Wide2UTF8(lpApplicationName) : "";
+      rdcstr cmd = lpCommandLine ? StringFormat::Wide2UTF8(lpCommandLine) : "";
+      if(cmd.size() > 200)
+        cmd.resize(200);
+      RDCLOG("CreateProcessInternalW (inline): inject=%d app='%s' cmd='%s'", inject ? 1 : 0,
+             app.c_str(), cmd.c_str());
+    }
+
+    return Hooked_CreateProcess(
+        "CreateProcessInternalW",
+        [=](DWORD flags, LPVOID env, LPPROCESS_INFORMATION pi) {
+          return realFn(hUserToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
+                        lpThreadAttributes, bInheritHandles, flags, env, lpCurrentDirectory,
+                        lpStartupInfo, pi, hNewToken);
+        },
+        dwCreationFlags, inject, lpEnvironment, lpProcessInformation);
+  }
+#endif
 };
 
 SysHook SysHook::syshooks;

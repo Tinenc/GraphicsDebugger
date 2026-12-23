@@ -45,6 +45,62 @@
 
 #define VERBOSE_DEBUG_HOOK OPTION_OFF
 
+struct LdrUnicodeString
+{
+  USHORT Length;
+  USHORT MaximumLength;
+  PWSTR Buffer;
+};
+
+struct LdrDllLoadedNotificationData
+{
+  ULONG Flags;
+  const LdrUnicodeString *FullDllName;
+  const LdrUnicodeString *BaseDllName;
+  PVOID DllBase;
+  ULONG SizeOfImage;
+};
+
+union LdrDllNotificationData
+{
+  LdrDllLoadedNotificationData Loaded;
+  LdrDllLoadedNotificationData Unloaded;
+};
+
+typedef VOID(CALLBACK *PFN_LdrDllNotification)(ULONG NotificationReason,
+                                               const LdrDllNotificationData *NotificationData,
+                                               PVOID Context);
+typedef LONG(NTAPI *PFN_LdrRegisterDllNotification)(ULONG Flags,
+                                                    PFN_LdrDllNotification NotificationFunction,
+                                                    PVOID Context, PVOID *Cookie);
+typedef LONG(NTAPI *PFN_LdrUnregisterDllNotification)(PVOID Cookie);
+
+static const ULONG kLdrDllNotificationReasonLoaded = 1;
+
+static bool LdrUnicodeEqualsInsensitive(const LdrUnicodeString *str, const wchar_t *target)
+{
+  if(!str || !str->Buffer || !target)
+    return false;
+  size_t charCount = str->Length / sizeof(wchar_t);
+  size_t targetLen = 0;
+  while(target[targetLen])
+    targetLen++;
+  if(charCount != targetLen)
+    return false;
+  for(size_t i = 0; i < charCount; i++)
+  {
+    wchar_t a = str->Buffer[i];
+    wchar_t b = target[i];
+    if(a >= L'A' && a <= L'Z')
+      a = wchar_t(a - L'A' + L'a');
+    if(b >= L'A' && b <= L'Z')
+      b = wchar_t(b - L'A' + L'a');
+    if(a != b)
+      return false;
+  }
+  return true;
+}
+
 static uint64_t DelayImportThunkRVA(DWORD tableRVA, DWORD slot, DWORD thunkSize)
 {
   return uint64_t(tableRVA) + uint64_t(slot) * uint64_t(thunkSize);
@@ -234,6 +290,14 @@ struct CachedHookData
   Threading::CriticalSection mainDelayLock;
   std::map<void *, void *> mainDelayTargets;
   bool mainDelayReadFailureLogged = false;
+  bool mainDelayD3D12Hooked = false;
+  DWORD mainImageSize = 0;
+  PVOID ldrNotifyCookie = NULL;
+  HANDLE delayWatchWakeEvent = NULL;
+  HANDLE delayWatchStopEvent = NULL;
+  HANDLE delayWatchThread = NULL;
+  int32_t dllNotifyAnyCount = 0;
+  int32_t dllNotifyGraphicsSeen = 0;
   std::function<HMODULE(const rdcstr &, HANDLE, DWORD)> libraryIntercept;
 
   int32_t posthooking = 0;
@@ -336,10 +400,14 @@ struct CachedHookData
             *hook.orig = (void *)real;
           bool already = false;
           if(ApplyHook(hook, slotEntry, already, "main-image-delay-import", module, library))
+          {
             RDCLOG(
                 "Graphics resolved delay hook installed: moduleBase=%p import=%s!%s entry=%p "
                 "real=%p hook=%p",
                 module, library, hook.function.c_str(), entry, real, hook.hook);
+            if(!_stricmp(library, "d3d12.dll") && hook.function == "D3D12CreateDevice")
+              mainDelayD3D12Hooked = true;
+          }
           break;
         }
       }
@@ -541,6 +609,7 @@ struct CachedHookData
         mainDelayImportRVA = delay.VirtualAddress;
         mainDelayImportSize = delay.Size;
       }
+      mainImageSize = optHeader->SizeOfImage;
       ProcessMainDelayImports(module, delay, optHeader->SizeOfImage);
     }
 
@@ -1167,6 +1236,167 @@ void LibraryHooks::BeginHookRegistration()
   InitHookData();
 }
 
+static void HookAllModules();
+
+static VOID CALLBACK MainDelayLdrNotification(ULONG NotificationReason,
+                                              const LdrDllNotificationData *NotificationData,
+                                              PVOID Context)
+{
+  if(NotificationReason != kLdrDllNotificationReasonLoaded || !NotificationData || !Context)
+    return;
+
+  CachedHookData *hookData = (CachedHookData *)Context;
+  if(hookData->mainDelayD3D12Hooked)
+    return;
+
+  const LdrUnicodeString *baseName = NotificationData->Loaded.BaseDllName;
+  if(LdrUnicodeEqualsInsensitive(baseName, L"d3d12.dll") ||
+     LdrUnicodeEqualsInsensitive(baseName, L"dxgi.dll"))
+  {
+    Atomic::Inc32(&hookData->dllNotifyGraphicsSeen);
+  }
+
+  Atomic::Inc32(&hookData->dllNotifyAnyCount);
+  if(hookData->delayWatchWakeEvent)
+    SetEvent(hookData->delayWatchWakeEvent);
+}
+
+static DWORD WINAPI MainDelayWatchThreadProc(LPVOID param)
+{
+  CachedHookData *hookData = (CachedHookData *)param;
+  if(!hookData)
+    return 0;
+
+  RDCLOG("Graphics main delay watcher started: targets=%zu ldrNotify=%s",
+         hookData->mainDelayTargets.size(), hookData->ldrNotifyCookie ? "on" : "off");
+
+  HANDLE waits[2] = {hookData->delayWatchStopEvent, hookData->delayWatchWakeEvent};
+  const ULONGLONG startTick = GetTickCount64();
+  const ULONGLONG maxWatchMs = 120000ULL;
+  bool loggedGraphicsLoad = false;
+  int32_t lastNotifyCount = 0;
+
+  while(!hookData->mainDelayD3D12Hooked)
+  {
+    if(GetTickCount64() - startTick >= maxWatchMs)
+    {
+      RDCLOG("Graphics main delay watcher timed out after %llums (d3d12=%p dxgi=%p)",
+             maxWatchMs, GetModuleHandleA("d3d12.dll"), GetModuleHandleA("dxgi.dll"));
+      break;
+    }
+
+    const bool d3d12Loaded = (GetModuleHandleA("d3d12.dll") != NULL);
+    const DWORD waitMs = d3d12Loaded ? 2 : 50;
+    DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, waitMs);
+    if(waitRes == WAIT_OBJECT_0)
+      break;
+
+    if(!loggedGraphicsLoad && (hookData->dllNotifyGraphicsSeen > 0 || d3d12Loaded))
+    {
+      loggedGraphicsLoad = true;
+      RDCLOG("Graphics DLL load observed in delay watcher: d3d12=%p dxgi=%p ldrGraphicsSeen=%d",
+             GetModuleHandleA("d3d12.dll"), GetModuleHandleA("dxgi.dll"),
+             (int)hookData->dllNotifyGraphicsSeen);
+    }
+
+    HMODULE mainMod = GetModuleHandleW(NULL);
+    if(mainMod && hookData->mainDelayImportRVA && hookData->mainDelayImportSize &&
+       hookData->mainImageSize)
+    {
+      IMAGE_DATA_DIRECTORY delayDir = {};
+      delayDir.VirtualAddress = hookData->mainDelayImportRVA;
+      delayDir.Size = hookData->mainDelayImportSize;
+      hookData->ProcessMainDelayImports(mainMod, delayDir, hookData->mainImageSize);
+    }
+
+    int32_t curNotifyCount = hookData->dllNotifyAnyCount;
+    if(curNotifyCount != lastNotifyCount)
+    {
+      lastNotifyCount = curNotifyCount;
+      HookAllModules();
+    }
+
+    if(hookData->mainDelayD3D12Hooked)
+    {
+      HookAllModules();
+      RDCLOG("Graphics main delay watcher completed: D3D12CreateDevice hooked in %llums",
+             GetTickCount64() - startTick);
+      break;
+    }
+  }
+
+  return 0;
+}
+
+static void StartMainDelayWatcherIfNeeded()
+{
+  if(!s_HookData || !s_HookData->hookAll || s_HookData->mainDelayD3D12Hooked ||
+     s_HookData->mainDelayTargets.empty() || s_HookData->delayWatchThread != NULL)
+    return;
+
+  s_HookData->delayWatchWakeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+  s_HookData->delayWatchStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if(!s_HookData->delayWatchWakeEvent || !s_HookData->delayWatchStopEvent)
+    return;
+
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if(ntdll)
+  {
+    PFN_LdrRegisterDllNotification regFn =
+        (PFN_LdrRegisterDllNotification)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+    if(regFn)
+    {
+      PVOID cookie = NULL;
+      if(regFn(0, &MainDelayLdrNotification, s_HookData, &cookie) == 0)
+        s_HookData->ldrNotifyCookie = cookie;
+    }
+  }
+
+  s_HookData->delayWatchThread =
+      CreateThread(NULL, 0, &MainDelayWatchThreadProc, s_HookData, 0, NULL);
+}
+
+static void StopMainDelayWatcher()
+{
+  if(!s_HookData)
+    return;
+
+  if(s_HookData->ldrNotifyCookie)
+  {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if(ntdll)
+    {
+      PFN_LdrUnregisterDllNotification unregFn =
+          (PFN_LdrUnregisterDllNotification)GetProcAddress(ntdll, "LdrUnregisterDllNotification");
+      if(unregFn)
+        unregFn(s_HookData->ldrNotifyCookie);
+    }
+    s_HookData->ldrNotifyCookie = NULL;
+  }
+
+  if(s_HookData->delayWatchStopEvent)
+    SetEvent(s_HookData->delayWatchStopEvent);
+
+  if(s_HookData->delayWatchThread)
+  {
+    WaitForSingleObject(s_HookData->delayWatchThread, 250);
+    CloseHandle(s_HookData->delayWatchThread);
+    s_HookData->delayWatchThread = NULL;
+  }
+
+  if(s_HookData->delayWatchWakeEvent)
+  {
+    CloseHandle(s_HookData->delayWatchWakeEvent);
+    s_HookData->delayWatchWakeEvent = NULL;
+  }
+
+  if(s_HookData->delayWatchStopEvent)
+  {
+    CloseHandle(s_HookData->delayWatchStopEvent);
+    s_HookData->delayWatchStopEvent = NULL;
+  }
+}
+
 // hook all functions for currently loaded modules.
 // some of these hooks (as above) will hook LoadLibrary/GetProcAddress, to protect
 void LibraryHooks::EndHookRegistration()
@@ -1192,6 +1422,8 @@ void LibraryHooks::EndHookRegistration()
 
     s_HookData->missedOrdinals = false;
   }
+
+  StartMainDelayWatcherIfNeeded();
 }
 
 void LibraryHooks::Refresh()
@@ -1205,6 +1437,8 @@ void LibraryHooks::ReplayInitialise()
 
 void LibraryHooks::RemoveHooks()
 {
+  StopMainDelayWatcher();
+
   LibraryHooks::RemoveHookCallbacks();
 
   for(auto it = s_InstalledHooks.begin(); it != s_InstalledHooks.end(); ++it)
